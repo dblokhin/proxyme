@@ -346,8 +346,6 @@ func defaultConnect(addressType int, addr []byte, port int) (net.Conn, error) {
 		return conn, err
 	}
 
-	_ = conn.(*net.TCPConn).SetLinger(0) // nolint
-
 	return conn, nil
 }
 
