@@ -42,10 +42,23 @@ func (w *notingWriter) Write(p []byte) (int, error) {
 
 // gssConn is encapsulated GSSAPI connection. To its reader it is a stream of bytes: the borders of the messages
 // do not show.
+//
+// One goroutine may read and another one write at the same time. The implementation of GSSAPI does not notice this:
+// its methods are called one after another.
 type gssConn struct {
 	raw    io.ReadWriteCloser
 	gssapi GSSAPI
-	buffer bytes.Buffer // decoded data that has not been read yet
+	turn   chan struct{} // has room for one: whoever calls a method of gssapi holds the place
+	buffer bytes.Buffer  // decoded data that has not been read yet
+}
+
+// inTurn runs op, which calls a method of gssapi and copies the result: the next call may overwrite it. Reading from
+// and writing to the connection beneath do not belong in op, because one direction would stop the other one.
+func (g *gssConn) inTurn(op func() error) error {
+	g.turn <- struct{}{}
+	defer func() { <-g.turn }()
+
+	return op()
 }
 
 func (g *gssConn) Read(p []byte) (int, error) {
@@ -70,15 +83,16 @@ func (g *gssConn) receive() error {
 		return err
 	}
 
-	payload, err := g.gssapi.Decode(msg.token)
-	if err != nil {
+	return g.inTurn(func() error {
+		payload, err := g.gssapi.Decode(msg.token)
+		if err != nil {
+			return err
+		}
+
+		_, err = g.buffer.Write(payload)
+
 		return err
-	}
-
-	// the buffer keeps a copy: the payload belongs to the implementation of GSSAPI, which may use its memory again
-	_, err = g.buffer.Write(payload)
-
-	return err
+	})
 }
 
 // maxGSSPortion is how much data goes into one message at most. The other half of the largest token is left for what
@@ -103,18 +117,24 @@ func (g *gssConn) Write(p []byte) (int, error) {
 
 // send puts the data into one message and writes it to the connection beneath.
 func (g *gssConn) send(data []byte) error {
-	token, err := g.gssapi.Encode(data)
+	var message []byte
+
+	err := g.inTurn(func() error {
+		token, err := g.gssapi.Encode(data)
+		if err != nil {
+			return err
+		}
+
+		msg := gssapiMessage{version: subnVersion, messageType: gssEncapsulation, token: token}
+		message, err = msg.encode()
+
+		return err
+	})
 	if err != nil {
 		return err
 	}
 
-	msg := gssapiMessage{
-		version:     subnVersion,
-		messageType: gssEncapsulation,
-		token:       token,
-	}
-
-	_, err = msg.WriteTo(g.raw)
+	_, err = writeMessage(g.raw, message)
 
 	return err
 }

@@ -27,7 +27,16 @@ const (
 // fails the Write or Read of the client connection: the session ends, onError gets the error, and the client gets
 // no message about it.
 //
-// No limit stops a running method, so each of them has to limit its own time, see Options.
+// An object serves one client and needs no locking: its methods are called one after another, never two at a time.
+// This also holds while data is relayed in both directions, when Encode and Decode are called in any order and from
+// different goroutines. What a method returns is copied before the next call, so it may be in the same memory
+// each time.
+//
+// No limit stops a running method, so each of them has to limit its own time, see Options. Handle does not wait for
+// the methods when a limit expires or its context ends: a call may still be running after Handle has returned, and
+// a call may even begin then. So do not release a native security context right after Handle. Tie its life to the
+// object instead: release it by runtime.AddCleanup on the object, and call runtime.KeepAlive on the object at the end
+// of each method that uses the context.
 type GSSAPI interface {
 	// AcceptContext accepts the next authentication token of the client, as gss_accept_sec_context() does, and is
 	// called once for each of them. An implementation keeps the context between the calls: the first one starts with
@@ -126,8 +135,9 @@ type Options struct {
 	Authenticate func(username, password []byte) error
 
 	// GSSAPI enables GSS-API authentication method.
-	// This func is wantCalled whenever new GSSAPI client connects to get an object
-	// implementing GSSAPI interface. If it returns an error, the client is refused at once with the same message
+	// This func is called for each client that authenticates by GSSAPI and returns an object of its own for each of
+	// them, never the same one for two clients: an object holds the security context of its client, and only the calls
+	// for one client come one after another. If it returns an error, the client is refused at once with the same message
 	// as after an error of the methods of GSSAPI, and onError of Handle gets the error.
 	// OPTIONAL, default disabled.
 	GSSAPI func() (GSSAPI, error)

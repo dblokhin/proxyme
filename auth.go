@@ -124,6 +124,7 @@ func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	return &gssConn{
 		raw:    conn,
 		gssapi: gssapi,
+		turn:   make(chan struct{}, 1),
 	}, nil
 }
 

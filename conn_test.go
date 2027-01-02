@@ -5,6 +5,7 @@ import (
 	"io"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -42,7 +43,7 @@ func TestGSSConn_readsStream(t *testing.T) {
 	ms := newGSSMocks(t)
 	ms.expectParts(&bytes.Buffer{}, "", "first", "", "", "the second", "3", "")
 
-	require.NoError(t, iotest.TestReader(&gssConn{raw: ms.raw, gssapi: ms.gssapi}, []byte("firstthe second3")))
+	require.NoError(t, iotest.TestReader(&gssConn{raw: ms.raw, gssapi: ms.gssapi, turn: make(chan struct{}, 1)}, []byte("firstthe second3")))
 }
 
 func TestGSSConn_failsAfterDataBefore(t *testing.T) {
@@ -50,7 +51,7 @@ func TestGSSConn_failsAfterDataBefore(t *testing.T) {
 	ms := newGSSMocks(t)
 	ms.expectParts(iotest.ErrReader(errUnitRead), "before")
 
-	got, err := io.ReadAll(iotest.OneByteReader(&gssConn{raw: ms.raw, gssapi: ms.gssapi}))
+	got, err := io.ReadAll(iotest.OneByteReader(&gssConn{raw: ms.raw, gssapi: ms.gssapi, turn: make(chan struct{}, 1)}))
 	require.Equal(t, "before", string(got))
 	require.ErrorIs(t, err, errUnitRead)
 }
@@ -65,7 +66,7 @@ func TestGSSConn_writeKeepsUnreadData(t *testing.T) {
 	})
 	message := gssMessage(gssEncapsulation, mask([]byte(reply)))
 	ms.raw.EXPECT().Write(message).Return(len(message), nil)
-	conn := &gssConn{raw: ms.raw, gssapi: ms.gssapi}
+	conn := &gssConn{raw: ms.raw, gssapi: ms.gssapi, turn: make(chan struct{}, 1)}
 
 	command := make([]byte, len("command"))
 	_, err := io.ReadFull(conn, command)
@@ -78,6 +79,88 @@ func TestGSSConn_writeKeepsUnreadData(t *testing.T) {
 	got, err := io.ReadAll(conn)
 	require.NoError(t, err)
 	require.Equal(t, ", data", string(got))
+}
+
+// However a call of Decode ends, Encode is called only after it, and then it is called.
+func TestGSSConn_methodsTakeTurns(t *testing.T) {
+	t.Parallel()
+	token := mask([]byte("data"))
+
+	tests := map[string]struct {
+		decode func() ([]byte, error)
+		check  func(t *testing.T, gotErr error, panicked any)
+	}{
+		"success": {
+			decode: func() ([]byte, error) { return []byte("data"), nil },
+			check: func(t *testing.T, gotErr error, panicked any) {
+				require.NoError(t, gotErr)
+				require.Nil(t, panicked)
+			},
+		},
+		"error": {
+			decode: func() ([]byte, error) { return nil, errUnitRead },
+			check: func(t *testing.T, gotErr error, panicked any) {
+				require.ErrorIs(t, gotErr, errUnitRead)
+				require.Nil(t, panicked)
+			},
+		},
+		"panic": {
+			decode: func() ([]byte, error) { panic(errUnitRead) },
+			check: func(t *testing.T, _ error, panicked any) {
+				require.Equal(t, errUnitRead, panicked)
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms := newGSSMocks(t)
+				release, encoding := make(chan struct{}), make(chan struct{})
+				ms.raw.EXPECT().Read(gomock.Any()).MinTimes(1).
+					DoAndReturn(bytes.NewReader(gssMessage(gssEncapsulation, token)).Read)
+				ms.raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) { return len(p), nil })
+				// gomock calls these functions without its lock, so they may wait for each other
+				ms.gssapi.EXPECT().Decode(token).DoAndReturn(func([]byte) ([]byte, error) {
+					<-release
+					return tt.decode()
+				})
+				ms.gssapi.EXPECT().Encode([]byte("reply")).DoAndReturn(func(data []byte) ([]byte, error) {
+					close(encoding)
+					return mask(data), nil
+				})
+				conn := &gssConn{raw: ms.raw, gssapi: ms.gssapi, turn: make(chan struct{}, 1)}
+
+				read, written := make(chan struct{}), make(chan error, 1)
+				var (
+					gotErr   error
+					panicked any
+				)
+				go func() {
+					defer close(read)
+					defer func() { panicked = recover() }()
+					_, gotErr = conn.Read(make([]byte, 1))
+				}()
+				synctest.Wait()
+				go func() {
+					_, err := conn.Write([]byte("reply"))
+					written <- err
+				}()
+				synctest.Wait()
+				select {
+				case <-encoding:
+					require.Fail(t, "Encode is called while Decode is running")
+				default:
+				}
+
+				close(release)
+				<-read
+				tt.check(t, gotErr, panicked)
+				require.NoError(t, <-written)
+			})
+		})
+	}
 }
 
 func TestGSSConn_writeCountsSentData(t *testing.T) {
@@ -162,7 +245,7 @@ func TestGSSConn_writeCountsSentData(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ms := tt.setupMocks(t, tt.args)
-			conn := &gssConn{raw: ms.raw, gssapi: ms.gssapi}
+			conn := &gssConn{raw: ms.raw, gssapi: ms.gssapi, turn: make(chan struct{}, 1)}
 
 			sent, gotErr := conn.Write(make([]byte, 2*maxGSSPortion+1))
 			tt.check(t, sent, gotErr)
