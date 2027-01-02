@@ -21,9 +21,6 @@ import (
 //
 // Source of both: chosen by the agents in issue #6.
 
-// shortLimit is a limit that a test waits for.
-const shortLimit = 200 * time.Millisecond
-
 // A client that has not sent its complete command within HandshakeTimeout after the start of Handle
 // is disconnected, and Handle returns. The limit covers greeting, authentication and command together,
 // also if the client keeps sending single bytes.
