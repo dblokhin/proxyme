@@ -790,6 +790,7 @@ func Test_parseAddress(t *testing.T) {
 	}
 }
 
+// makeTCPConn returns a connection to a local server that closes it at once.
 func makeTCPConn() (net.Conn, error) {
 	ls, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
@@ -797,7 +798,9 @@ func makeTCPConn() (net.Conn, error) {
 	}
 	defer ls.Close()
 	go func() {
-		_, _ = ls.Accept()
+		if conn, err := ls.Accept(); err == nil {
+			_ = conn.Close()
+		}
 	}()
 
 	return net.Dial("tcp", ls.Addr().String())
