@@ -21,6 +21,8 @@ var (
 	ErrNotAllowed         = errors.New("not allowed by ruleset")
 	ErrConnectionRefused  = errors.New("connection refused")
 	ErrTTLExpired         = errors.New("ttl expired")
+
+	errUnknownAddr = errors.New("no tcp address with a valid ip")
 )
 
 // as defined http://www.ietf.org/rfc/rfc1928.txt
@@ -255,9 +257,10 @@ func runConnect(state *state) (transition, error) {
 	}
 	defer conn.Close() // nolint
 
+	// The client already has this connection, the address only informs it. BIND has to fail without an address.
 	reply, err := successReply(conn.LocalAddr())
 	if err != nil {
-		return nil, fmt.Errorf("local address: %w", err)
+		reply = commandReply{rep: succeeded, addressType: ipv4, addr: net.IPv4zero.To4()}
 	}
 
 	if err := sendReply(state, reply); err != nil {
@@ -284,7 +287,7 @@ func reject(state *state, status commandStatus, err error) (transition, error) {
 	return failCommand, err
 }
 
-// successReply is the reply to a command that has succeeded with the address addr.
+// successReply is the reply to a command that has succeeded with the address addr. It fails if addr is unknown.
 func successReply(addr net.Addr) (commandReply, error) {
 	addrType, ip, port, err := parseAddress(addr)
 	if err != nil {
@@ -332,15 +335,18 @@ func failCommand(state *state) (transition, error) {
 	return nil, nil
 }
 
+// parseAddress returns the address in the form that a reply has. An address is known only if it is a TCP address
+// with a valid IP. Custom connections and listeners may have any other one, or none.
 func parseAddress(addr net.Addr) (addressType, net.IP, int, error) {
-	tcp, ok := addr.(*net.TCPAddr)
-	if !ok {
-		return 0, nil, 0, fmt.Errorf("it is not tcp addr")
+	if tcp, ok := addr.(*net.TCPAddr); ok && tcp != nil {
+		if ip := tcp.IP.To4(); ip != nil {
+			return ipv4, ip, tcp.Port, nil
+		}
+		if ip := tcp.IP.To16(); ip != nil {
+			return ipv6, ip, tcp.Port, nil
+		}
 	}
-	if len(tcp.IP.To4()) == net.IPv4len {
-		return ipv4, tcp.IP.To4(), tcp.Port, nil
-	}
-	return ipv6, tcp.IP, tcp.Port, nil
+	return 0, nil, 0, fmt.Errorf("%w: %T", errUnknownAddr, addr)
 }
 
 // peers are the addresses from which BIND accepts a connection. An unspecified address (0.0.0.0 or ::)
@@ -379,10 +385,10 @@ func expectedPeers(state *state) (peers, error) {
 }
 
 func (p peers) include(addr net.Addr) bool {
-	tcp, ok := addr.(*net.TCPAddr)
+	_, known, _, err := parseAddress(addr)
 
 	return slices.ContainsFunc(p, func(ip net.IP) bool {
-		return ip.IsUnspecified() || ok && ip.Equal(tcp.IP)
+		return ip.IsUnspecified() || err == nil && ip.Equal(known)
 	})
 }
 
