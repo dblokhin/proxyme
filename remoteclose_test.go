@@ -20,12 +20,12 @@ func (c reportedConn) LocalAddr() net.Addr { return c.local }
 
 // If a session fails after CONNECT has connected to the remote server or BIND has accepted its peer, but before
 // relaying begins, this connection is closed when Handle returns. The session fails here if the client does not get
-// the whole success reply, because it has gone, does not take the reply within HandshakeTimeout or the context ends,
-// or if the address for this reply is not a TCP address.
+// the whole success reply, because it has gone, does not take the reply within HandshakeTimeout or the context ends.
+// BIND also fails here if the address of the peer is not a TCP address.
 // Reason: nobody else knows this connection, so it would stay open as long as the remote side keeps it.
 // Source: issue #10. That it is closed before the return and not at some later time was chosen by the agents.
 //
-// What the client is told if the address cannot be reported is not a promise of this test.
+// What the client of BIND is told if the address of the peer cannot be reported is not a promise of this test.
 func TestRemoteConnection_closedWhenSessionFailsBeforeRelaying(t *testing.T) {
 	tcp, notTCP := net.Addr(localPeer), net.Addr(&net.UnixAddr{Name: "@remote", Net: "unix"})
 
@@ -51,6 +51,7 @@ func TestRemoteConnection_closedWhenSessionFailsBeforeRelaying(t *testing.T) {
 
 	failures := []struct {
 		name string
+		only string // the only command that fails this way, empty means both
 		addr net.Addr
 		opts Options
 		act  func(s *session, stop func()) // makes the session fail after the replies that succeed
@@ -68,13 +69,16 @@ func TestRemoteConnection_closedWhenSessionFailsBeforeRelaying(t *testing.T) {
 			s.receive(1)
 			stop()
 		}},
-		{name: "address is not a TCP address", addr: notTCP, act: func(s *session, _ func()) {
+		{name: "address is not a TCP address", only: "BIND", addr: notTCP, act: func(s *session, _ func()) {
 			go func() { _, _ = io.Copy(io.Discard, s.client) }() // takes a reply, if there is one
 		}},
 	}
 
 	for _, command := range commands {
 		for _, failure := range failures {
+			if failure.only != "" && failure.only != command.name {
+				continue
+			}
 			t.Run(command.name+", "+failure.name, func(t *testing.T) {
 				t.Parallel()
 				ctx, stop := context.WithCancel(context.Background())

@@ -1028,34 +1028,6 @@ func Test_runConnect(t *testing.T) {
 			},
 		},
 		{
-			name: "non tcp connect",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return &net.UDPConn{}, nil
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err == nil {
-					return fmt.Errorf("unexpected error but got nil")
-				}
-				if t != nil {
-					return fmt.Errorf("want transition nil")
-				}
-				return nil
-			},
-		},
-		{
 			name: "reply: network error",
 			args: args{
 				state: &state{

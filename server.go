@@ -112,6 +112,10 @@ type Options struct {
 	// that embeds net.Conn, or the method returns an error, the connection is closed instead, and the client
 	// loses what the server has not sent yet.
 	//
+	// The connection may have any local address. The client gets it in the reply if it is a *net.TCPAddr with
+	// a valid IP. Any other address, or none, is unknown to the client: the reply is the same X'00' (succeeded)
+	// with 0.0.0.0:0, and the session goes on as usual.
+	//
 	// Connect SHOULD return one the following errors: ErrNotAllowed, ErrHostUnreachable, ErrNetworkUnreachable,
 	// ErrConnectionRefused, ErrTTLExpired. According to this errors Server responds corresponding reply status:
 	//  o  X'00' succeeded  <- Connect returns no errors
@@ -153,7 +157,9 @@ type Options struct {
 	// held by the proxy until then. After such data the proxy does not notice that the client leaves, and the wait
 	// ends at the latest with BindTimeout.
 	//
-	// What Connect says about CloseWrite also holds for the connections that the listener accepts.
+	// What Connect says about CloseWrite also holds for the connections that the listener accepts. What it says about
+	// an unknown address does not: BIND exists to tell the client the addresses of the listener and of the peer,
+	// so without one of them it fails with X'01' (general failure) in the reply that would name it.
 	// OPTIONAL.
 	Listen func() (net.Listener, error)
 

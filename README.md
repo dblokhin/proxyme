@@ -16,7 +16,8 @@ This project fully implements all the requirements outlined in the specification
 with the exception of the UDP ASSOCIATE command, which may be implemented in the future.
 
 - **CONNECT command**: Standard command for connecting to a destination server.
-- **Custom CONNECT**: Allows creating customs tunnels to destination server.
+- **Custom CONNECT**: Allows creating customs tunnels to destination server. The connection may have any local address:
+  if it is not a TCP address with a valid IP, the client gets `0.0.0.0:0` in the successful reply.
 - **BIND command**: Allows an incoming connection from the host that the client has named in its request.
   The IP address of the peer is compared, its port is not. Connections from other addresses are closed while BIND goes
   on waiting. The address `0.0.0.0` or `::` turns the check off for this request. A domain name is resolved by the proxy
