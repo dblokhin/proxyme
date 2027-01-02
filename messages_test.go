@@ -2,1092 +2,495 @@ package proxyme
 
 import (
 	"bytes"
-	"errors"
-	"fmt"
 	"io"
 	"net"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 func Test_authRequest_ReadFrom(t *testing.T) {
+	t.Parallel()
 	//+----+----------+----------+
 	//|VER | NMETHODS | METHODS  |
 	//+----+----------+----------+
 	//| 1  |    1     | 1 to 255 |
 	//+----+----------+----------+
-	methods := byte(3)
-	payload := []byte{protoVersion, methods, 0x01, 0x02, 0x03}
+	payload := []byte{5, 3, 1, 2, 3}
 
 	type args struct {
-		r io.Reader
+		payload []byte
 	}
-	tests := []struct {
-		name  string
+
+	tests := map[string]struct {
 		args  args
-		check func(*authRequest, int64, error) error
+		check func(t *testing.T, got authRequest, n int64, gotErr error)
 	}{
-		{
-			name: "common case",
-			args: args{
-				r: bytes.NewReader(payload),
-			},
-			check: func(msg *authRequest, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-
-				if i != int64(len(payload)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payload))
-				}
-				if msg.version != protoVersion {
-					return fmt.Errorf("got proto version %d, want %d", msg.version, protoVersion)
-				}
-				if len(msg.methods) != int(methods) {
-					return fmt.Errorf("got methods size %d, want %d", len(msg.methods), methods)
-				}
-				if !slices.Equal(msg.methods, []authMethod{1, 2, 3}) {
-					return fmt.Errorf("got methods %v, want %v", msg.methods, []authMethod{1, 2, 3})
-				}
-				return nil
+		"common case": {
+			args: args{payload},
+			check: func(t *testing.T, got authRequest, n int64, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, int64(len(payload)), n)
+				require.Equal(t, authRequest{version: 5, methods: []authMethod{1, 2, 3}}, got)
 			},
 		},
-		{
-			name: "EOF",
-			args: args{
-				r: bytes.NewReader(payload[:3]),
-			},
-			check: func(req *authRequest, i int64, err error) error {
-				if err == nil && !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected error got %v, want %v", err, io.EOF)
-				}
-
-				return nil
+		"EOF": {
+			args: args{payload[:3]},
+			check: func(t *testing.T, _ authRequest, n int64, gotErr error) {
+				require.ErrorIs(t, gotErr, io.ErrUnexpectedEOF)
+				require.Equal(t, int64(3), n)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := &authRequest{}
-			gotN, err := a.ReadFrom(tt.args.r)
-			if err := tt.check(a, gotN, err); err != nil {
-				t.Errorf("ReadFrom() = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got authRequest
+			n, gotErr := got.ReadFrom(bytes.NewReader(tt.args.payload))
+			tt.check(t, got, n, gotErr)
 		})
 	}
 }
 
 func Test_commandRequest_ReadFrom(t *testing.T) {
+	t.Parallel()
 	//+----+-----+-------+------+----------+----------+
 	//|VER | CMD |  RSV  | ATYP | DST.ADDR | DST.PORT |
 	//+----+-----+-------+------+----------+----------+
 	//| 1  |  1  | X'00' |  1   | Variable |    2     |
 	//+----+-----+-------+------+----------+----------+
-	//ip6       addressType = 1
-	//domainName addressType = 3
-	//ip6       addressType = 4
-	port := byte(0x77)
-	ip4 := net.ParseIP("192.168.0.1").To4()
-	ip6 := ip4.To16()
+	// ipv4       addressType = 1
+	// domainName addressType = 3
+	// ipv6       addressType = 4
+	ip4 := []byte{192, 168, 0, 1}
+	ip6 := []byte(net.ParseIP("192.168.0.1")) // IPv4-mapped, in 16 bytes
 	domain := []byte("google")
-	payloadipv4 := []byte{protoVersion, byte(connect), 0x00, byte(ipv4), ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port}
-	payloadipv6 := []byte{protoVersion, byte(connect), 0x00, byte(ipv6), ip6[0], ip6[1], ip6[2], ip6[3], ip6[4], ip6[5],
-		ip6[6], ip6[7], ip6[8], ip6[9], ip6[10], ip6[11], ip6[12], ip6[13], ip6[14], ip6[15], 0x00, port}
-	payloadDomain := []byte{protoVersion, byte(connect), 0x00, byte(domainName), byte(len(domain)), domain[0], domain[1],
-		domain[2], domain[3], domain[4], domain[5], 0x00, port}
-	invalidAddrType := []byte{protoVersion, byte(connect), 0x00, 0x10, ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port}
+	const port = 0x1277
+	payload4 := append(append([]byte{5, 1, 0, 1}, ip4...), 0x12, 0x77)
+	payload6 := append(append([]byte{5, 1, 0, 4}, ip6...), 0x12, 0x77)
+	payloadDomain := append(append([]byte{5, 1, 0, 3, 6}, domain...), 0x12, 0x77)
 
 	type args struct {
-		r io.Reader
+		payload []byte
 	}
-	tests := []struct {
-		name  string
+
+	// reads is the check that the whole payload is read and gives this request.
+	reads := func(payload []byte, want commandRequest) func(*testing.T, commandRequest, int64, error) {
+		return func(t *testing.T, got commandRequest, n int64, gotErr error) {
+			require.NoError(t, gotErr)
+			require.Equal(t, int64(len(payload)), n)
+			require.Equal(t, want, got)
+		}
+	}
+
+	tests := map[string]struct {
 		args  args
-		check func(*commandRequest, int64, error) error
+		check func(t *testing.T, got commandRequest, n int64, gotErr error)
 	}{
-		{
-			name: "common case ip4",
-			args: args{
-				r: bytes.NewReader(payloadipv4),
-			},
-			check: func(msg *commandRequest, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-				if i != int64(len(payloadipv4)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payloadipv4))
-				}
-				if msg.version != protoVersion {
-					return fmt.Errorf("got proto version %d, want %d", msg.version, protoVersion)
-				}
-				if msg.commandType != connect {
-					return fmt.Errorf("got command %d, want %d", msg.commandType, connect)
-				}
-				if msg.rsv != 0 {
-					return fmt.Errorf("got rsv %d, want %d", msg.rsv, 0)
-				}
-				if msg.addressType != ipv4 {
-					return fmt.Errorf("got address type %d, want %d", msg.addressType, ip4)
-				}
-				if !bytes.Equal(msg.addr, ip4) {
-					return fmt.Errorf("got ip %v, want %v", msg.addr, ip4)
-				}
-				if msg.port != uint16(port) {
-					return fmt.Errorf("got port %d, want %d", msg.port, port)
-				}
-
-				return nil
+		"common case ip4":    {args{payload4}, reads(payload4, commandRequest{5, connect, 0, ipv4, ip4, port})},
+		"common case ip6":    {args{payload6}, reads(payload6, commandRequest{5, connect, 0, ipv6, ip6, port})},
+		"common case domain": {args{payloadDomain}, reads(payloadDomain, commandRequest{5, connect, 0, domainName, domain, port})},
+		"invalid address type": {
+			args: args{[]byte{5, 1, 0, 0x10, 192, 168, 0, 1, 0, 0x77}},
+			check: func(t *testing.T, got commandRequest, _ int64, gotErr error) {
+				require.ErrorIs(t, gotErr, errInvalidAddrType)
+				require.Equal(t, addressType(0x10), got.addressType)
 			},
 		},
-		{
-			name: "common case ip6",
-			args: args{
-				r: bytes.NewReader(payloadipv6),
-			},
-			check: func(msg *commandRequest, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-
-				if i != int64(len(payloadipv6)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payloadipv6))
-				}
-				if msg.version != protoVersion {
-					return fmt.Errorf("got proto version %d, want %d", msg.version, protoVersion)
-				}
-				if msg.commandType != connect {
-					return fmt.Errorf("got command %d, want %d", msg.commandType, connect)
-				}
-				if msg.rsv != 0 {
-					return fmt.Errorf("got rsv %d, want %d", msg.rsv, 0)
-				}
-				if msg.addressType != ipv6 {
-					return fmt.Errorf("got address type %d, want %d", msg.addressType, ip6)
-				}
-				if !bytes.Equal(msg.addr, ip6) {
-					return fmt.Errorf("got ip %v, want %v", msg.addr, ip6)
-				}
-				if msg.port != uint16(port) {
-					return fmt.Errorf("got port %d, want %d", msg.port, port)
-				}
-				return nil
-			},
-		},
-		{
-			name: "common case domain",
-			args: args{
-				r: bytes.NewReader(payloadDomain),
-			},
-			check: func(msg *commandRequest, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-				if i != int64(len(payloadDomain)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payloadDomain))
-				}
-				if msg.version != protoVersion {
-					return fmt.Errorf("got proto version %d, want %d", msg.version, protoVersion)
-				}
-				if msg.commandType != connect {
-					return fmt.Errorf("got command %d, want %d", msg.commandType, connect)
-				}
-				if msg.rsv != 0 {
-					return fmt.Errorf("got rsv %d, want %d", msg.rsv, 0)
-				}
-				if msg.addressType != domainName {
-					return fmt.Errorf("got address type %d, want %d", msg.addressType, domainName)
-				}
-				if !bytes.Equal(msg.addr, domain) {
-					return fmt.Errorf("got domain %v, want %v", msg.addr, domain)
-				}
-				if msg.port != uint16(port) {
-					return fmt.Errorf("got port %d, want %d", msg.port, port)
-				}
-				return nil
-			},
-		},
-		{
-			name: "invalid address type",
-			args: args{
-				r: bytes.NewReader(invalidAddrType),
-			},
-			check: func(msg *commandRequest, i int64, err error) error {
-				if !errors.Is(err, errInvalidAddrType) {
-					return fmt.Errorf("got %v, want %v", err, errInvalidAddrType)
-				}
-				if msg.addressType != 0x10 {
-					return fmt.Errorf("got addr type %v, want %v", msg.addressType, 0x10)
-				}
-				return nil
-			},
-		},
-		{
-			name: "EOF",
-			args: args{
-				r: bytes.NewReader(payloadipv4[:3]),
-			},
-			check: func(msg *commandRequest, i int64, err error) error {
-				if err == nil && !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected error got %v, want %v", err, io.EOF)
-				}
-
-				return nil
+		"EOF": {
+			args: args{payload4[:3]},
+			check: func(t *testing.T, _ commandRequest, n int64, gotErr error) {
+				require.ErrorIs(t, gotErr, io.ErrUnexpectedEOF)
+				require.Equal(t, int64(3), n)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &commandRequest{}
-			gotN, err := c.ReadFrom(tt.args.r)
-			if err := tt.check(c, gotN, err); err != nil {
-				t.Errorf("ReadFrom() = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got commandRequest
+			n, gotErr := got.ReadFrom(bytes.NewReader(tt.args.payload))
+			tt.check(t, got, n, gotErr)
 		})
 	}
 }
 
 func Test_loginRequest_ReadFrom(t *testing.T) {
+	t.Parallel()
 	//+----+------+----------+------+----------+
 	//|VER | ULEN |  UNAME   | PLEN |  PASSWD  |
 	//+----+------+----------+------+----------+
 	//| 1  |  1   | 1 to 255 |  1   | 1 to 255 |
 	//+----+------+----------+------+----------+
-	username := []byte("xxx")
-	password := []byte("yyy")
-	payload := []byte{subnVersion, byte(len(username)), username[0], username[1], username[2],
-		byte(len(password)), password[0], password[1], password[2]}
-	type args struct {
-		reader io.Reader
-	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*loginRequest, int64, error) error
-	}{
-		{
-			name: "common case",
-			args: args{
-				reader: bytes.NewReader(payload),
-			},
-			check: func(msg *loginRequest, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-				if i != int64(len(payload)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payload))
-				}
-				if msg.version != subnVersion {
-					return fmt.Errorf("got proto version %d, want %d", msg.version, subnVersion)
-				}
-				if !slices.Equal(msg.username, username) {
-					return fmt.Errorf("got username %s, want %s", msg.username, username)
-				}
-				if !slices.Equal(msg.password, password) {
-					return fmt.Errorf("got password %s, want %s", msg.password, password)
-				}
-				return nil
-			},
-		},
-		{
-			name: "EOF",
-			args: args{
-				reader: bytes.NewReader(payload[:3]),
-			},
-			check: func(req *loginRequest, i int64, err error) error {
-				if err == nil && !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected error got %v, want %v", err, io.EOF)
-				}
+	payload := []byte("\x01\x03xxx\x03yyy")
 
-				return nil
+	type args struct {
+		payload []byte
+	}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got loginRequest, n int64, gotErr error)
+	}{
+		"common case": {
+			args: args{payload},
+			check: func(t *testing.T, got loginRequest, n int64, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, int64(len(payload)), n)
+				require.Equal(t, loginRequest{1, []byte("xxx"), []byte("yyy")}, got)
+			},
+		},
+		"EOF": {
+			args: args{payload[:3]},
+			check: func(t *testing.T, _ loginRequest, n int64, gotErr error) {
+				require.ErrorIs(t, gotErr, io.ErrUnexpectedEOF)
+				require.Equal(t, int64(3), n)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := &loginRequest{}
-			gotN, err := r.ReadFrom(tt.args.reader)
-			if err := tt.check(r, gotN, err); err != nil {
-				t.Errorf("ReadFrom() = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got loginRequest
+			n, gotErr := got.ReadFrom(bytes.NewReader(tt.args.payload))
+			tt.check(t, got, n, gotErr)
 		})
 	}
 }
 
 func Test_gssapiMessage_ReadFrom(t *testing.T) {
+	t.Parallel()
 	//+------+------+------+.......................+
 	//+ ver  | mtyp | len  |       token           |
 	//+------+------+------+.......................+
 	//+ 0x01 | 0x01 | 0x02 | up to 2^16 - 1 octets |
 	//+------+------+------+.......................+
-
 	token := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 11, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}
-	payload := append([]byte{subnVersion, gssAuthentication, 0x00, byte(len(token))}, token...)
-	type args struct {
-		reader io.Reader
-	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*gssapiMessage, int64, error) error
-	}{
-		{
-			name: "common case",
-			args: args{
-				reader: bytes.NewReader(payload),
-			},
-			check: func(msg *gssapiMessage, i int64, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error %v", err)
-				}
-				if i != int64(len(payload)) {
-					return fmt.Errorf("got len %d, want %d", i, len(payload))
-				}
-				if msg.version != subnVersion {
-					return fmt.Errorf("got version %d, want %d", msg.version, subnVersion)
-				}
-				if msg.messageType != gssAuthentication {
-					return fmt.Errorf("got message type %d, want %d", msg.messageType, gssAuthentication)
-				}
-				if !slices.Equal(msg.token, token) {
-					return fmt.Errorf("got token %s, want %s", msg.token, token)
-				}
-				return nil
-			},
-		},
-		{
-			name: "EOF",
-			args: args{
-				reader: bytes.NewReader(payload[:3]),
-			},
-			check: func(req *gssapiMessage, i int64, err error) error {
-				if err == nil && !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected error got %v, want %v", err, io.EOF)
-				}
+	payload := append([]byte{1, gssAuthentication, 0, 21}, token...)
 
-				return nil
+	type args struct {
+		payload []byte
+	}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got gssapiMessage, n int64, gotErr error)
+	}{
+		"common case": {
+			args: args{payload},
+			check: func(t *testing.T, got gssapiMessage, n int64, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, int64(len(payload)), n)
+				require.Equal(t, gssapiMessage{1, gssAuthentication, token}, got)
+			},
+		},
+		"EOF": {
+			args: args{payload[:3]},
+			check: func(t *testing.T, _ gssapiMessage, n int64, gotErr error) {
+				require.ErrorIs(t, gotErr, io.ErrUnexpectedEOF)
+				require.Equal(t, int64(3), n)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			m := &gssapiMessage{}
-			gotN, err := m.ReadFrom(tt.args.reader)
-			if err := tt.check(m, gotN, err); err != nil {
-				t.Errorf("ReadFrom() = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got gssapiMessage
+			n, gotErr := got.ReadFrom(bytes.NewReader(tt.args.payload))
+			tt.check(t, got, n, gotErr)
 		})
 	}
 }
 
+// accepted and refusedWith are the checks of validate.
+func accepted(t *testing.T, gotErr error) {
+	t.Helper()
+	require.NoError(t, gotErr)
+}
+
+func refusedWith(want error) func(t *testing.T, gotErr error) {
+	return func(t *testing.T, gotErr error) {
+		t.Helper()
+		require.ErrorIs(t, gotErr, want)
+	}
+}
+
 func Test_commandRequest_validate(t *testing.T) {
-	ip := net.ParseIP("192.168.1.1").To4()
+	t.Parallel()
+	ip := []byte{192, 168, 1, 1}
 
-	type fields struct {
-		version     uint8
-		commandType commandType
-		rsv         uint8
-		addressType addressType
-		addr        []byte
-		port        uint16
+	type args struct {
+		request commandRequest
 	}
-	tests := []struct {
-		name   string
-		fields fields
-		check  func(error) error
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, gotErr error)
 	}{
-		{
-			name: "common valid",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return fmt.Errorf("got %q, want nil", err)
-				}
-
-				return nil
-			},
+		"common valid":  {args{commandRequest{5, connect, 0, ipv4, ip, 1080}}, accepted},
+		"invalid proto": {args{commandRequest{0, connect, 0, ipv4, ip, 1080}}, refusedWith(errInvalidCommandVersion)},
+		"invalid rsv":   {args{commandRequest{5, connect, 1, ipv4, ip, 1080}}, refusedWith(errInvalidRsv)},
+		"invalid address type 0": {
+			args{commandRequest{5, connect, 0, 0, ip, 1080}}, refusedWith(errInvalidAddrType),
 		},
-		{
-			name: "invalid proto",
-			fields: fields{
-				version:     0,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid proto error")
-			},
+		"invalid address type 2": {
+			args{commandRequest{5, connect, 0, 2, ip, 1080}}, refusedWith(errInvalidAddrType),
 		},
-		{
-			name: "invalid rsv",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         1,
-				addressType: ipv4,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid rsv error")
-			},
+		"invalid address type 5": {
+			args{commandRequest{5, connect, 0, 5, ip, 1080}}, refusedWith(errInvalidAddrType),
 		},
-		{
-			name: "invalid address type",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: 0,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
+		"invalid address ipv6 type + ip v4": {
+			args{commandRequest{5, connect, 0, ipv6, ip, 1080}}, refusedWith(errInvalidAddr),
 		},
-		{
-			name: "invalid address type",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: 2,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
+		"invalid address ipv4 type + ip nil": {
+			args{commandRequest{5, connect, 0, ipv4, nil, 1080}}, refusedWith(errInvalidAddr),
 		},
-		{
-			name: "invalid address type",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: 5,
-				addr:        ip,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
+		"invalid address ipv4 type + [3]ip": {
+			args{commandRequest{5, connect, 0, ipv4, []byte{1, 2, 3}, 1080}}, refusedWith(errInvalidAddr),
 		},
-		{
-			name: "invalid address ipv6 type + ip v4",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv6,
-				addr:        ip.To4(),
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
-		},
-		{
-			name: "invalid address ipv4 type + ip nil",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        nil,
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
-		},
-		{
-			name: "invalid address ipv4 type + [3]ip",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        []byte{1, 2, 3},
-				port:        1080,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid address type error")
-			},
-		},
-		{
-			name: "invalid port",
-			fields: fields{
-				version:     protoVersion,
-				commandType: connect,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        ip,
-				port:        0,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid port error")
-			},
-		},
+		"invalid port": {args{commandRequest{5, connect, 0, ipv4, ip, 0}}, refusedWith(errInvalidPort)},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := &commandRequest{
-				version:     tt.fields.version,
-				commandType: tt.fields.commandType,
-				rsv:         tt.fields.rsv,
-				addressType: tt.fields.addressType,
-				addr:        tt.fields.addr,
-				port:        tt.fields.port,
-			}
-			if err := tt.check(c.validate()); err != nil {
-				t.Errorf("validate() error = %v", err)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t, tt.args.request.validate())
 		})
 	}
 }
 
 func Test_authRequest_validate(t *testing.T) {
-	type fields struct {
-		version uint8
-		methods []authMethod
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		check  func(error) error
-	}{
-		{
-			name: "common valid",
-			fields: fields{
-				version: protoVersion,
-				methods: []authMethod{typeNoAuth, typeLogin, typeGSSAPI},
-			},
-			check: func(err error) error {
-				if err != nil {
-					return fmt.Errorf("got %q, want nil", err)
-				}
+	t.Parallel()
+	methods := []authMethod{typeNoAuth, typeLogin, typeGSSAPI}
 
-				return nil
-			},
-		},
-		{
-			name: "invalid proto",
-			fields: fields{
-				version: 0,
-				methods: []authMethod{typeNoAuth, typeLogin, typeGSSAPI},
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid proto error")
-			},
-		},
-		{
-			name: "empty methods",
-			fields: fields{
-				version: protoVersion,
-				methods: []authMethod{},
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid authenticate method error")
-			},
-		},
+	type args struct {
+		request authRequest
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := &authRequest{
-				version: tt.fields.version,
-				methods: tt.fields.methods,
-			}
-			if err := tt.check(a.validate()); err != nil {
-				t.Errorf("validate() error = %v", err)
-			}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, gotErr error)
+	}{
+		"common valid":  {args{authRequest{5, methods}}, accepted},
+		"invalid proto": {args{authRequest{0, methods}}, refusedWith(errInvalidAuthVersion)},
+		"empty methods": {args{authRequest{5, []authMethod{}}}, refusedWith(errEmptyMethods)},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t, tt.args.request.validate())
 		})
 	}
 }
 
 func Test_loginRequest_validate(t *testing.T) {
-	type fields struct {
-		version  uint8
-		username []byte
-		password []byte
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		check  func(error) error
-	}{
-		{
-			name: "common valid",
-			fields: fields{
-				version:  subnVersion,
-				username: []byte("username"),
-				password: []byte("password"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return fmt.Errorf("got %q, want nil", err)
-				}
+	t.Parallel()
+	username, password := []byte("username"), []byte("password")
 
-				return nil
-			},
-		},
-		{
-			name: "invalid proto",
-			fields: fields{
-				version:  0,
-				username: []byte("username"),
-				password: []byte("password"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid proto error")
-			},
-		},
-		{
-			name: "invalid username",
-			fields: fields{
-				version:  subnVersion,
-				username: nil,
-				password: []byte("password"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid username error")
-			},
-		},
-		{
-			name: "invalid password",
-			fields: fields{
-				version:  subnVersion,
-				username: []byte("username"),
-				password: nil,
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid password error")
-			},
-		},
+	type args struct {
+		request loginRequest
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := &loginRequest{
-				version:  tt.fields.version,
-				username: tt.fields.username,
-				password: tt.fields.password,
-			}
-			if err := tt.check(r.validate()); err != nil {
-				t.Errorf("validate() error = %v", err)
-			}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, gotErr error)
+	}{
+		"common valid":     {args{loginRequest{1, username, password}}, accepted},
+		"invalid proto":    {args{loginRequest{0, username, password}}, refusedWith(errInvalidSubnVersion)},
+		"invalid username": {args{loginRequest{1, nil, password}}, refusedWith(errEmptyUsername)},
+		"invalid password": {args{loginRequest{1, username, nil}}, refusedWith(errEmptyPassword)},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t, tt.args.request.validate())
 		})
 	}
 }
 
 func Test_gssapiMessage_validate(t *testing.T) {
-	type fields struct {
-		version     uint8
-		messageType uint8
-		token       []byte
-	}
-	type args struct {
-		messageType uint8
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		args   args
-		check  func(error) error
-	}{
-		{
-			name: "common valid",
-			args: args{messageType: gssAuthentication},
-			fields: fields{
-				version:     subnVersion,
-				messageType: gssAuthentication,
-				token:       []byte("some_string_token"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return fmt.Errorf("got %q, want nil", err)
-				}
+	t.Parallel()
+	token := []byte("some_string_token")
 
-				return nil
-			},
-		},
-		{
-			name: "invalid proto",
-			args: args{messageType: gssAuthentication},
-			fields: fields{
-				version:     0,
-				messageType: gssAuthentication,
-				token:       []byte("some_string_token"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid proto error")
-			},
-		},
-		{
-			name: "invalid message type",
-			args: args{messageType: gssAuthentication},
-			fields: fields{
-				version:     subnVersion,
-				messageType: 0,
-				token:       []byte("some_string_token"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid message type error")
-			},
-		},
-		{
-			name: "invalid message type",
-			args: args{messageType: gssAuthentication},
-			fields: fields{
-				version:     subnVersion,
-				messageType: 4,
-				token:       []byte("some_string_token"),
-			},
-			check: func(err error) error {
-				if err != nil {
-					return nil
-				}
-				return fmt.Errorf("got nil, want invalid message type error")
-			},
-		},
+	type args struct {
+		message gssapiMessage // is expected to be of the type gssAuthentication
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			m := &gssapiMessage{
-				version:     tt.fields.version,
-				messageType: tt.fields.messageType,
-				token:       tt.fields.token,
-			}
-			if err := tt.check(m.validate(tt.args.messageType)); err != nil {
-				t.Errorf("validate() error = %v", err)
-			}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, gotErr error)
+	}{
+		"common valid":           {args{gssapiMessage{1, gssAuthentication, token}}, accepted},
+		"invalid proto":          {args{gssapiMessage{0, gssAuthentication, token}}, refusedWith(errInvalidSubnVersion)},
+		"invalid message type 0": {args{gssapiMessage{1, 0, token}}, refusedWith(errInvalidMessageType)},
+		"invalid message type 4": {args{gssapiMessage{1, 4, token}}, refusedWith(errInvalidMessageType)},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tt.check(t, tt.args.message.validate(gssAuthentication))
 		})
 	}
 }
 
 func Test_authReply_WriteTo(t *testing.T) {
+	t.Parallel()
 	//+----+--------+
 	//|VER | METHOD |
 	//+----+--------+
 	//| 1  |   1    |
 	//+----+--------+
+	var got bytes.Buffer
+	n, err := authReply{method: typeGSSAPI}.WriteTo(&got)
+	require.NoError(t, err)
+	require.Equal(t, []byte{5, 1}, got.Bytes())
+	require.Equal(t, int64(2), n)
+}
 
-	type fields struct {
-		method authMethod
+// writeMocks is the destination of a message.
+type writeMocks struct {
+	w *MockConn
+}
+
+// The three ways in which a message meets its destination.
+func takesMessage(message []byte) func(t *testing.T) writeMocks {
+	return func(t *testing.T) writeMocks {
+		t.Helper()
+		ms := writeMocks{NewMockConn(gomock.NewController(t))}
+		ms.w.EXPECT().Write(message).Return(len(message), nil)
+		return ms
 	}
-	tests := []struct {
-		name    string
-		fields  fields
-		wantW   []byte
-		wantN   int64
-		wantErr bool
-	}{
-		{
-			name: "common write",
-			fields: fields{
-				method: typeGSSAPI,
-			},
-			wantW:   []byte{protoVersion, byte(typeGSSAPI)},
-			wantN:   2,
-			wantErr: false,
-		},
+}
+
+func failsToWrite(t *testing.T) writeMocks {
+	t.Helper()
+	ms := writeMocks{NewMockConn(gomock.NewController(t))}
+	ms.w.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+	return ms
+}
+
+func getsNothing(t *testing.T) writeMocks {
+	t.Helper()
+	return writeMocks{NewMockConn(gomock.NewController(t))}
+}
+
+// written and notWritten are the checks of WriteTo.
+func written(size int) func(t *testing.T, n int64, gotErr error) {
+	return func(t *testing.T, n int64, gotErr error) {
+		t.Helper()
+		require.NoError(t, gotErr)
+		require.Equal(t, int64(size), n)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := authReply{
-				method: tt.fields.method,
-			}
-			w := &bytes.Buffer{}
-			gotN, err := a.WriteTo(w)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("WriteTo() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if gotW := w.Bytes(); !bytes.Equal(gotW, tt.wantW) {
-				t.Errorf("WriteTo() gotW = %v, want %v", gotW, tt.wantW)
-			}
-			if gotN != tt.wantN {
-				t.Errorf("WriteTo() gotN = %v, want %v", gotN, tt.wantN)
-			}
-		})
+}
+
+func notWritten(want error) func(t *testing.T, n int64, gotErr error) {
+	return func(t *testing.T, n int64, gotErr error) {
+		t.Helper()
+		require.ErrorIs(t, gotErr, want)
+		require.Zero(t, n)
 	}
 }
 
 func Test_commandReply_WriteTo(t *testing.T) {
+	t.Parallel()
 	// +----+-----+-------+------+----------+----------+
 	// |VER | REP |  RSV  | ATYP | BND.ADDR | BND.PORT |
 	// +----+-----+-------+------+----------+----------+
 	// | 1  |  1  | X'00' |  1   | Variable |    2     |
 	// +----+-----+-------+------+----------+----------+
-	port := byte(0x77)
-	ip4 := net.ParseIP("192.168.0.1").To4()
-	ip6 := ip4.To16()
-	domain := []byte("google")
+	ip4 := []byte{192, 168, 0, 1}
+	ip6 := []byte(net.ParseIP("192.168.0.1")) // IPv4-mapped, in 16 bytes
+	const port = 0x1277
+	message4 := append(append([]byte{5, 0, 0, 1}, ip4...), 0x12, 0x77)
+	message6 := append(append([]byte{5, 7, 0, 4}, ip6...), 0x12, 0x77)
+	messageDomain := []byte("\x05\x01\x00\x03\x06google\x12\x77")
 
-	type fields struct {
-		rep         commandStatus
-		rsv         uint8
-		addressType addressType
-		addr        []byte
-		port        uint16
+	type args struct {
+		reply commandReply
 	}
-	tests := []struct {
-		name    string
-		buf     io.ReadWriter
-		fields  fields
-		wantW   []byte
-		wantN   int64
-		wantErr bool
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) writeMocks
+		check      func(t *testing.T, n int64, gotErr error)
 	}{
-		{
-			name: "common ipv4",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				rep:         succeeded,
-				rsv:         0,
-				addressType: ipv4,
-				addr:        ip4,
-				port:        uint16(port),
-			},
-			wantW:   []byte{protoVersion, byte(succeeded), 0x00, byte(ipv4), ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port},
-			wantN:   int64(len([]byte{protoVersion, byte(succeeded), 0x00, 0x01, ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port})),
-			wantErr: false,
+		"common ipv4": {
+			args{commandReply{succeeded, 0, ipv4, ip4, port}}, takesMessage(message4), written(len(message4)),
 		},
-		{
-			name: "common ipv6",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				rep:         notSupported,
-				rsv:         0,
-				addressType: ipv6,
-				addr:        ip6,
-				port:        uint16(port),
-			},
-			wantW: []byte{protoVersion, byte(notSupported), 0x00, byte(ipv6), ip6[0], ip6[1], ip6[2], ip6[3], ip6[4], ip6[5],
-				ip6[6], ip6[7], ip6[8], ip6[9], ip6[10], ip6[11], ip6[12], ip6[13], ip6[14], ip6[15], 0x00, port},
-			wantN: int64(len([]byte{protoVersion, byte(notSupported), 0x00, 0x04, ip6[0], ip6[1], ip6[2], ip6[3], ip6[4], ip6[5],
-				ip6[6], ip6[7], ip6[8], ip6[9], ip6[10], ip6[11], ip6[12], ip6[13], ip6[14], ip6[15], 0x00, port})),
-			wantErr: false,
+		"common ipv6": {
+			args{commandReply{notSupported, 0, ipv6, ip6, port}}, takesMessage(message6), written(len(message6)),
 		},
-		{
-			name: "common domain",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				rep:         sockFailure,
-				rsv:         0,
-				addressType: domainName,
-				addr:        domain,
-				port:        uint16(port),
-			},
-			wantW: []byte{protoVersion, byte(sockFailure), 0x00, byte(domainName), byte(len(domain)), domain[0], domain[1],
-				domain[2], domain[3], domain[4], domain[5], 0x00, port},
-			wantN: int64(len([]byte{protoVersion, byte(sockFailure), 0x00, byte(domainName), byte(len(domain)), domain[0], domain[1],
-				domain[2], domain[3], domain[4], domain[5], 0x00, port})),
-			wantErr: false,
+		"common domain": {
+			args{commandReply{sockFailure, 0, domainName, []byte("google"), port}},
+			takesMessage(messageDomain), written(len(messageDomain)),
 		},
-		{
-			name: "invalid domain (big size)",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				rep:         succeeded,
-				rsv:         0,
-				addressType: domainName,
-				addr:        make([]byte, maxDomainSize+1),
-				port:        uint16(port),
-			},
-			wantW:   nil,
-			wantN:   0,
-			wantErr: true,
+		"invalid domain (big size)": {
+			args{commandReply{succeeded, 0, domainName, make([]byte, maxDomainSize+1), port}},
+			getsNothing, notWritten(errInvalidAddr),
 		},
-		{
-			name: "network error",
-			buf: &fakeRWCloser{
-				fnWrite: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				},
-				fnRead: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				},
-			},
-			fields: fields{
-				rep:         succeeded,
-				rsv:         0,
-				addressType: domainName,
-				addr:        make([]byte, maxDomainSize+1),
-				port:        uint16(port),
-			},
-			wantW:   nil,
-			wantN:   0,
-			wantErr: true,
+		"network error": {
+			args{commandReply{succeeded, 0, domainName, make([]byte, maxDomainSize), port}},
+			failsToWrite, notWritten(errUnitWrite),
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := commandReply{
-				rep:         tt.fields.rep,
-				rsv:         tt.fields.rsv,
-				addressType: tt.fields.addressType,
-				addr:        tt.fields.addr,
-				port:        tt.fields.port,
-			}
-			gotN, err := r.WriteTo(tt.buf)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("WriteTo() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if gotW, _ := io.ReadAll(tt.buf); !bytes.Equal(gotW, tt.wantW) {
-				t.Errorf("WriteTo() gotW = %v, want %v", gotW, tt.wantW)
-			}
-			if gotN != tt.wantN {
-				t.Errorf("WriteTo() gotN = %v, want %v", gotN, tt.wantN)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+
+			n, gotErr := tt.args.reply.WriteTo(ms.w)
+			tt.check(t, n, gotErr)
 		})
 	}
 }
 
 func Test_gssapiMessage_WriteTo(t *testing.T) {
+	t.Parallel()
 	// +------+------+------+.......................+
 	// + ver  | mtyp | len  |       token           |
 	// +------+------+------+.......................+
 	// + 0x01 | 0x01 | 0x02 | up to 2^16 - 1 octets |
 	// +------+------+------+.......................+
 	token := []byte{1, 2, 3, 4, 5, 6, 7, 9, 10} // for test len within a byte
-	type fields struct {
-		version     uint8
-		messageType uint8
-		token       []byte
+	message := append([]byte{1, gssAuthentication, 0, 9}, token...)
+
+	type args struct {
+		message gssapiMessage
 	}
-	tests := []struct {
-		name    string
-		buf     io.ReadWriter
-		fields  fields
-		wantW   []byte
-		wantN   int64
-		wantErr bool
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) writeMocks
+		check      func(t *testing.T, n int64, gotErr error)
 	}{
-		{
-			name: "common",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				version:     subnVersion,
-				messageType: gssAuthentication,
-				token:       token,
-			},
-			wantW:   append([]byte{subnVersion, gssAuthentication, 00, byte(len(token))}, token...),
-			wantN:   int64(len(token) + 4),
-			wantErr: false,
+		"common": {
+			args{gssapiMessage{1, gssAuthentication, token}}, takesMessage(message), written(len(message)),
 		},
-		{
-			name: "invalid token size",
-			buf:  &bytes.Buffer{},
-			fields: fields{
-				version:     subnVersion,
-				messageType: gssAuthentication,
-				token:       make([]byte, maxTokenSize+1), // <<-- too big token
-			},
-			wantW:   nil,
-			wantN:   0,
-			wantErr: true,
+		"invalid token size": {
+			args{gssapiMessage{1, gssAuthentication, make([]byte, maxTokenSize+1)}},
+			getsNothing, notWritten(errInvalidTokenSize),
 		},
-		{
-			name: "network error",
-			buf: &fakeRWCloser{
-				fnWrite: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				},
-				fnRead: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				},
-			},
-			fields: fields{
-				version:     subnVersion,
-				messageType: gssAuthentication,
-				token:       token,
-			},
-			wantW:   nil,
-			wantN:   0,
-			wantErr: true,
+		"network error": {
+			args{gssapiMessage{1, gssAuthentication, token}}, failsToWrite, notWritten(errUnitWrite),
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			m := &gssapiMessage{
-				version:     tt.fields.version,
-				messageType: tt.fields.messageType,
-				token:       tt.fields.token,
-			}
-			gotN, err := m.WriteTo(tt.buf)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("WriteTo() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if data, _ := io.ReadAll(tt.buf); !bytes.Equal(data, tt.wantW) {
-				t.Errorf("WriteTo() gotW = %v, want %v", data, tt.wantW)
-			}
-			if gotN != tt.wantN {
-				t.Errorf("WriteTo() gotN = %v, want %v", gotN, tt.wantN)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+
+			n, gotErr := tt.args.message.WriteTo(ms.w)
+			tt.check(t, n, gotErr)
 		})
 	}
 }

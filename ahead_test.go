@@ -1,117 +1,127 @@
 package proxyme
 
 import (
-	"errors"
 	"io"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
-var errUnitRead = errors.New("read failed")
-
-// script is a stream whose Reads return the given results one after another.
-type script struct {
-	t     *testing.T
-	steps []step
-}
-
-type step struct {
-	data string
-	err  error
-}
-
-func (s *script) Read(p []byte) (int, error) {
-	if len(s.steps) == 0 {
-		s.t.Error("read after the end")
-		return 0, io.ErrClosedPipe
-	}
-	next := s.steps[0]
-	s.steps = s.steps[1:]
-	return copy(p, next.data), next.err
-}
-
 func TestReadAhead(t *testing.T) {
-	tests := []struct {
-		name  string
-		steps []step
-		data  string
-		err   error // of the stream, nil for an ordinary end
-		left  error
-	}{
-		{name: "end", steps: []step{{"", io.EOF}}, left: io.EOF},
-		{name: "failure", steps: []step{{"", errUnitRead}}, err: errUnitRead, left: errUnitRead},
-		{name: "empty reads, then end", steps: []step{{}, {}, {"", io.EOF}}, left: io.EOF},
-		{name: "empty read, then data", steps: []step{{}, {"a", nil}, {"b", nil}, {"", io.EOF}}, data: "ab"},
-		{name: "data with end", steps: []step{{"a", io.EOF}}, data: "a"},
-		{name: "data with failure", steps: []step{{"a", errUnitRead}}, data: "a", err: errUnitRead},
-		{name: "data, then failure", steps: []step{{"a", nil}, {"", errUnitRead}}, data: "a", err: errUnitRead},
+	t.Parallel()
+
+	type args struct {
+		steps []step // what the Reads of the source return
 	}
-	for _, tt := range tests {
-		for name, hide := range map[string]bool{"Read": true, "WriteTo": false} {
-			t.Run(tt.name+", "+name, func(t *testing.T) {
-				onLeft := make(chan struct{}, 1)
-				ahead := readAhead(&script{t, tt.steps}, func() { onLeft <- struct{}{} })
+	type mockSet struct {
+		src *MockConn
+	}
+	type result struct {
+		data  string
+		err   error // of the stream
+		left  error
+		calls int // of onLeft
+	}
 
-				var src io.Reader = ahead
-				if hide {
-					src = struct{ io.Reader }{ahead}
-				}
-				var got strings.Builder
-				_, err := io.Copy(&got, src)
-				if got.String() != tt.data || !errors.Is(err, tt.err) {
-					t.Errorf("got %q, %v, want %q, %v", got.String(), err, tt.data, tt.err)
-				}
+	setupMocks := func(t *testing.T, args args) mockSet {
+		ms := mockSet{NewMockConn(gomock.NewController(t))}
+		expectReads(ms.src, args.steps...)
+		return ms
+	}
+	// left is the check of a stream that has ended with end before it has given any data. Its reader gets err.
+	left := func(end, err error) func(t *testing.T, got result) {
+		return func(t *testing.T, got result) {
+			require.Empty(t, got.data)
+			require.ErrorIs(t, got.err, err)
+			require.ErrorIs(t, got.left, errLeft)
+			require.ErrorIs(t, got.left, end)
+			require.Equal(t, 1, got.calls)
+		}
+	}
+	// stays is the check of a stream that has given data. Its reader gets err after them.
+	stays := func(data string, err error) func(t *testing.T, got result) {
+		return func(t *testing.T, got result) {
+			require.Equal(t, data, got.data)
+			require.ErrorIs(t, got.err, err)
+			require.NoError(t, got.left)
+			require.Zero(t, got.calls)
+		}
+	}
 
-				left := ahead.left()
-				if tt.left == nil {
-					if left != nil || len(onLeft) != 0 {
-						t.Errorf("left: %v, %d calls of onLeft, want none", left, len(onLeft))
-					}
-					return
-				}
-				if !errors.Is(left, errLeft) || !errors.Is(left, tt.left) {
-					t.Errorf("left: %v, want %v", left, tt.left)
-				}
-				select {
-				case <-onLeft:
-				case <-time.After(5 * time.Second):
-					t.Error("onLeft is not called")
-				}
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got result)
+	}{
+		"end":     {args{[]step{{"", io.EOF}}}, left(io.EOF, nil)},
+		"failure": {args{[]step{{"", errUnitRead}}}, left(errUnitRead, errUnitRead)},
+		"empty reads, then end": {
+			args{[]step{{}, {}, {"", io.EOF}}}, left(io.EOF, nil),
+		},
+		"empty read, then data": {
+			args{[]step{{}, {"a", nil}, {"b", nil}, {"", io.EOF}}}, stays("ab", nil),
+		},
+		"data with end":     {args{[]step{{"a", io.EOF}}}, stays("a", nil)},
+		"data with failure": {args{[]step{{"a", errUnitRead}}}, stays("a", errUnitRead)},
+		"data, then failure": {
+			args{[]step{{"a", nil}, {"", errUnitRead}}}, stays("a", errUnitRead),
+		},
+	}
+	readers := map[string]func(ahead *aheadReader) io.Reader{
+		"Read":    func(ahead *aheadReader) io.Reader { return struct{ io.Reader }{ahead} }, // hides WriteTo
+		"WriteTo": func(ahead *aheadReader) io.Reader { return ahead },
+	}
+
+	for name, tt := range tests {
+		for readerName, reader := range readers {
+			t.Run(name+", "+readerName, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					ms := setupMocks(t, tt.args)
+					var got result
+					ahead := readAhead(ms.src, func() { got.calls++ })
+
+					var data strings.Builder
+					_, got.err = io.Copy(&data, reader(ahead))
+					synctest.Wait() // onLeft runs beside the reader
+
+					got.data, got.left = data.String(), ahead.left()
+					tt.check(t, got)
+				})
 			})
 		}
 	}
 }
 
+// If left waited for the source, every goroutine of the bubble would be blocked, and this ends the test.
 func TestReadAhead_leftDoesNotWait(t *testing.T) {
-	ours, theirs := io.Pipe()
-	defer theirs.Close()
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ours, theirs := io.Pipe()
+		defer theirs.Close()
 
-	if err := readAhead(ours, func() {}).left(); err != nil {
-		t.Errorf("left: %v, want none", err)
-	}
-}
-
-// zeroCopy is a source that io.Copy can pass on without reading it.
-type zeroCopy struct {
-	io.Reader
-	used bool
-}
-
-func (z *zeroCopy) WriteTo(w io.Writer) (int64, error) {
-	z.used = true
-	return io.Copy(w, z.Reader)
+		ahead := readAhead(ours, func() {})
+		synctest.Wait() // now the Read is waiting
+		require.NoError(t, ahead.left())
+	})
 }
 
 // Without a limit io.Copy must get the connection itself after the data that has been read ahead.
 func TestReadAhead_keepsZeroCopy(t *testing.T) {
-	src := &zeroCopy{Reader: io.MultiReader(strings.NewReader("ahead"), strings.NewReader(", rest"))}
-	dst := &sink{}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		src, dst := NewMockDirectSource(ctrl), NewMockTCPConn(ctrl)
+		gomock.InOrder(
+			src.EXPECT().Read(gomock.Any()).
+				DoAndReturn(func(p []byte) (int, error) { return copy(p, "ahead"), nil }),
+			dst.EXPECT().Write([]byte("ahead")).Return(len("ahead"), nil),
+			src.EXPECT().WriteTo(dst).Return(int64(len(", rest")), nil),
+			dst.EXPECT().CloseWrite().Return(nil),
+		)
 
-	if err := relay(dst, readAhead(src, func() {}), nil); err != nil {
-		t.Fatalf("relay: %v", err)
-	}
-	if got := dst.data.String(); got != "ahead, rest" || !src.used {
-		t.Errorf("got %q, connection used directly: %v", got, src.used)
-	}
+		require.NoError(t, relay(dst, readAhead(src, func() {}), nil))
+	})
 }

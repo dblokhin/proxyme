@@ -977,3 +977,21 @@ func (s *session) run(exchanges []exchange) {
 		}
 	}
 }
+
+type fakeRWCloser struct {
+	fnWrite func(p []byte) (n int, err error)
+	fnRead  func(p []byte) (n int, err error)
+	fnClose func() error
+}
+
+func (f fakeRWCloser) Write(p []byte) (n int, err error) {
+	return f.fnWrite(p)
+}
+
+func (f fakeRWCloser) Read(p []byte) (n int, err error) {
+	return f.fnRead(p)
+}
+
+func (f fakeRWCloser) Close() error {
+	return f.fnClose()
+}

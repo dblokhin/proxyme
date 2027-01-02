@@ -1,290 +1,176 @@
 package proxyme
 
 import (
-	"context"
-	"errors"
-	"fmt"
 	"io"
-	"net"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 func Test_getAuthHandlers(t *testing.T) {
+	t.Parallel()
+
 	type args struct {
 		opts Options
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(map[authMethod]authHandler, error) error
-	}{
-		{
-			name: "no methods",
-			args: args{},
-			check: func(m map[authMethod]authHandler, err error) error {
-				if err == nil {
-					return fmt.Errorf("expect error but got nil")
-				}
-				if m != nil {
-					return fmt.Errorf("expec nil map but got some")
-				}
-				return nil
-			},
-		},
-		{
-			name: "noauth handler",
-			args: args{
-				opts: Options{AllowNoAuth: true},
-			},
-			check: func(m map[authMethod]authHandler, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
+	authenticate := func([]byte, []byte) error { return nil }
+	gssapi := func() (GSSAPI, error) { return nil, nil }
 
-				if len(m) != 1 {
-					return fmt.Errorf("wants just 1 no auth handler, got %d handlers", len(m))
-				}
-				method, ok := m[typeNoAuth]
-				if !ok {
-					return fmt.Errorf("noauth handler doesn't exist")
-				}
-				if method.method() != typeNoAuth {
-					return fmt.Errorf("invalid method id %d, want %d", method.method(), typeNoAuth)
-				}
-				return nil
+	// handles is the check that there are handlers of these methods, each under its own, and no others.
+	handles := func(methods ...authMethod) func(*testing.T, map[authMethod]authHandler, error) {
+		return func(t *testing.T, got map[authMethod]authHandler, gotErr error) {
+			require.NoError(t, gotErr)
+			require.Len(t, got, len(methods))
+			for _, method := range methods {
+				require.Contains(t, got, method)
+				require.Equal(t, method, got[method].method())
+			}
+		}
+	}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got map[authMethod]authHandler, gotErr error)
+	}{
+		"no methods": {
+			check: func(t *testing.T, got map[authMethod]authHandler, gotErr error) {
+				require.ErrorIs(t, gotErr, errNoAuthMethod)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "username handler",
-			args: args{
-				opts: Options{Authenticate: func(username, password []byte) error {
-					return nil
-				}},
-			},
-			check: func(m map[authMethod]authHandler, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if len(m) != 1 {
-					return fmt.Errorf("wants just 1 username handler, got %d handlers", len(m))
-				}
-				method, ok := m[typeLogin]
-				if !ok {
-					return fmt.Errorf("noauth handler doesn't exist")
-				}
-				if method.method() != typeLogin {
-					return fmt.Errorf("invalid method id %d, want %d", method.method(), typeLogin)
-				}
-				return nil
-			},
-		},
-		{
-			name: "gssapi handler",
-			args: args{
-				opts: Options{
-					GSSAPI: func() (GSSAPI, error) {
-						return nil, nil
-					},
-				},
-			},
-			check: func(m map[authMethod]authHandler, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if len(m) != 1 {
-					return fmt.Errorf("wants just 1 gssapi handler, got %d handlers", len(m))
-				}
-				method, ok := m[typeGSSAPI]
-				if !ok {
-					return fmt.Errorf("noauth handler doesn't exist")
-				}
-				if method.method() != typeGSSAPI {
-					return fmt.Errorf("invalid method id %d, want %d", method.method(), typeGSSAPI)
-				}
-				return nil
-			},
-		},
-		{
-			name: "multiple handlers",
-			args: args{
-				opts: Options{
-					AllowNoAuth: true,
-					Authenticate: func(username, password []byte) error {
-						return nil
-					},
-					GSSAPI: func() (GSSAPI, error) {
-						return nil, nil
-					},
-				},
-			},
-			check: func(m map[authMethod]authHandler, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if len(m) != 3 {
-					return fmt.Errorf("wants just 3 handlers, got %d handlers", len(m))
-				}
-				for k, method := range m {
-					if method.method() != k {
-						return fmt.Errorf("invalid method id %d, want %d", method.method(), k)
-					}
-				}
-				return nil
-			},
+		"noauth handler":   {args{Options{AllowNoAuth: true}}, handles(typeNoAuth)},
+		"username handler": {args{Options{Authenticate: authenticate}}, handles(typeLogin)},
+		"gssapi handler":   {args{Options{GSSAPI: gssapi}}, handles(typeGSSAPI)},
+		"multiple handlers": {
+			args{Options{AllowNoAuth: true, Authenticate: authenticate, GSSAPI: gssapi}},
+			handles(typeNoAuth, typeLogin, typeGSSAPI),
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := getAuthHandlers(tt.args.opts)
-			if err := tt.check(got, err); err != nil {
-				t.Errorf("getAuthHandlers() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, gotErr := getAuthHandlers(tt.args.opts)
+			tt.check(t, got, gotErr)
 		})
 	}
 }
 
+// New is the subject here, so the test calls the constructor.
 func TestNew(t *testing.T) {
+	t.Parallel()
+
 	type args struct {
-		opts Options
+		noAuth bool
+		listen bool
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*SOCKS5, error) error
+	type mockSet struct {
+		operations *MockOperations
+	}
+
+	notCalled := func(t *testing.T) mockSet { return mockSet{NewMockOperations(gomock.NewController(t))} }
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, got *SOCKS5, gotErr error)
 	}{
-		{
-			name: "no auth methods error",
-			args: args{},
-			check: func(socks5 *SOCKS5, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected error but got nil")
-				}
-				if socks5 != nil {
-					return fmt.Errorf("expected nil return")
-				}
-				return nil
+		"no auth methods error": {
+			setupMocks: notCalled,
+			check: func(t *testing.T, got *SOCKS5, gotErr error) {
+				require.ErrorIs(t, gotErr, errNoAuthMethod)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "common case",
-			args: args{
-				opts: Options{AllowNoAuth: true},
-			},
-			check: func(socks5 *SOCKS5, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if socks5 == nil {
-					return fmt.Errorf("got nil return")
-				}
-				if socks5.auth == nil {
-					return fmt.Errorf("invalid auth handlers")
-				}
-				if socks5.connect == nil {
-					return fmt.Errorf("invalid connect callback")
-				}
-				if socks5.listen != nil {
-					return fmt.Errorf("expected nil listen callback")
-				}
-				return nil
+		"common case": {
+			args:       args{noAuth: true},
+			setupMocks: notCalled,
+			check: func(t *testing.T, got *SOCKS5, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Contains(t, got.auth, typeNoAuth)
+				require.NotNil(t, got.connect)
+				require.Nil(t, got.listen)
 			},
 		},
-		{
-			name: "common case: specify listen",
-			args: args{
-				opts: Options{
-					AllowNoAuth: true,
-					Listen: func() (net.Listener, error) {
-						return nil, nil
-					}},
+		"common case: specify listen": {
+			args: args{noAuth: true, listen: true},
+			setupMocks: func(t *testing.T) mockSet {
+				ms := notCalled(t)
+				ms.operations.EXPECT().Listen().Return(nil, ErrNotAllowed) // by the check, not by New
+				return ms
 			},
-			check: func(socks5 *SOCKS5, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if socks5 == nil {
-					return fmt.Errorf("got nil return")
-				}
-				if socks5.auth == nil {
-					return fmt.Errorf("invalid auth handlers")
-				}
-				if socks5.connect == nil {
-					return fmt.Errorf("invalid connect callback")
-				}
-				if socks5.listen == nil {
-					return fmt.Errorf("invalid listen callback")
-				}
-				return nil
+			check: func(t *testing.T, got *SOCKS5, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Contains(t, got.auth, typeNoAuth)
+				require.NotNil(t, got.connect)
+				require.NotNil(t, got.listen)
+				_, err := got.listen()
+				require.ErrorIs(t, err, ErrNotAllowed)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := New(tt.args.opts)
-			if err := tt.check(got, err); err != nil {
-				t.Errorf("New() error = %v", err)
-				return
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			opts := Options{AllowNoAuth: tt.args.noAuth}
+			if tt.args.listen {
+				opts.Listen = ms.operations.Listen
 			}
+
+			got, gotErr := New(opts)
+			tt.check(t, got, gotErr)
 		})
 	}
 }
 
 func TestSOCKS5_Handle(t *testing.T) {
-	var called bool
+	t.Parallel()
 
-	type fields struct {
-		auth    map[authMethod]authHandler
-		listen  func() (net.Listener, error)
-		connect func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error)
-	}
 	type args struct {
-		conn    io.ReadWriteCloser
-		onError func(error)
+		noCallback bool
 	}
-	tests := []struct {
-		name       string
-		fields     fields
-		args       args
-		wantCalled bool
+	type mockSet struct {
+		conn *MockConn
+	}
+
+	setupMocks := func(t *testing.T) mockSet {
+		ms := mockSet{NewMockConn(gomock.NewController(t))}
+		expectReads(ms.conn, step{"", io.EOF})
+		return ms // the caller closes the connection, not Handle
+	}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got []error)
 	}{
-		{
-			name:   "check error: callback",
-			fields: fields{},
-			args: args{
-				conn: fakeRWCloser{fnRead: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				}},
-				onError: func(err error) {
-					called = errors.Is(err, io.EOF)
-				},
+		"check error: callback": {
+			check: func(t *testing.T, got []error) {
+				require.Len(t, got, 1)
+				require.ErrorIs(t, got[0], io.EOF)
 			},
-			wantCalled: true,
 		},
-		{
-			name:   "check error: nil callback",
-			fields: fields{},
-			args: args{
-				conn: fakeRWCloser{fnRead: func(p []byte) (n int, err error) {
-					return 0, io.EOF
-				}},
-			},
-			wantCalled: false,
+		"check error: nil callback": { // must not panic
+			args:  args{noCallback: true},
+			check: func(t *testing.T, got []error) { require.Empty(t, got) },
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := SOCKS5{
-				auth:    tt.fields.auth,
-				listen:  tt.fields.listen,
-				connect: tt.fields.connect,
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := setupMocks(t)
+			var got []error
+			onError := func(err error) { got = append(got, err) }
+			if tt.args.noCallback {
+				onError = nil
 			}
-			called = false // initialize
-			s.Handle(tt.args.conn, tt.args.onError)
-			if called != tt.wantCalled {
-				t.Errorf("error callback: got called %v, want %v", called, tt.wantCalled)
-				return
-			}
+			svc := SOCKS5{}
+
+			svc.Handle(ms.conn, onError)
+			tt.check(t, got)
 		})
 	}
 }
