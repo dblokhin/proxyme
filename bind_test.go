@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -175,11 +176,23 @@ func TestBind_acceptsNamedPeer(t *testing.T) {
 // Reason: what cannot be checked is not let in.
 // Source: chosen by the agents in issue #8.
 //
+// So is a connection that reports no address at all, a nil *net.TCPAddr or one whose IP has not 4 or 16 bytes.
+// Reason: the same. Options.Listen may return a listener of any kind, and none of them may crash the program.
+// Source: follows from issue #8, settled in issue #16.
+//
 // onError is not called for a stranger.
 // Reason: it is not an error of the session, and strangers could flood the log.
 // Source: chosen by the agents in issue #8.
 func TestBind_disconnectsStrangers(t *testing.T) {
 	expected4, expected6 := tcpAddr("10.1.2.3", 20), tcpAddr("2001:db8::1", 20)
+
+	unknown := []net.Addr{
+		&net.TCPAddr{IP: net.IP{10, 1, 2, 3, 0}, Port: 20}, // begins like the expected IPv4 address
+		&net.TCPAddr{IP: expected6.IP[:15], Port: 20},
+	}
+	for _, u := range unknownAddrs {
+		unknown = append(unknown, u.addr)
+	}
 
 	tests := []struct {
 		name      string
@@ -202,6 +215,8 @@ func TestBind_disconnectsStrangers(t *testing.T) {
 			&net.UnixAddr{Name: "@peer", Net: "unix"},
 			&net.UDPAddr{IP: expected4.IP, Port: 20},
 		}},
+		{"IPv4, unknown address", expected4.IP.To4(), expected4, unknown},
+		{"IPv6, unknown address", expected6.IP, expected6, unknown},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -212,7 +227,7 @@ func TestBind_disconnectsStrangers(t *testing.T) {
 			for _, from := range tt.strangers {
 				stranger := ls.connect(t, from)
 				go func() { _, _ = stranger.Write([]byte("for the client")) }()
-				expectClosed(t, "stranger "+from.String(), stranger)
+				expectClosed(t, fmt.Sprintf("stranger %#v", from), stranger)
 			}
 
 			peer := ls.connect(t, tt.expected)
