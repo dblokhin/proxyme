@@ -9,7 +9,7 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-//go:generate go run go.uber.org/mock/mockgen@v0.6.0 -source=mocks_test.go -destination=mock_connections_test.go -package=proxyme -mock_names=plainConn=MockConn,tcpConn=MockTCPConn,directSource=MockDirectSource,directDestination=MockDirectDestination
+//go:generate go run go.uber.org/mock/mockgen@v0.6.0 -source=mocks_test.go -destination=mock_connections_test.go -package=proxyme -mock_names=plainConn=MockConn,tcpConn=MockTCPConn,directSource=MockDirectSource,tcpListener=MockListener,directDestination=MockDirectDestination
 //go:generate go run go.uber.org/mock/mockgen@v0.6.0 -source=auth.go -destination=mock_auth_handler_test.go -package=proxyme -mock_names=authHandler=MockAuthHandler
 //go:generate go run go.uber.org/mock/mockgen@v0.6.0 -source=server.go -destination=mock_gssapi_test.go -package=proxyme
 
@@ -30,6 +30,11 @@ type tcpConn interface {
 type directSource interface {
 	io.Reader
 	io.WriterTo
+}
+
+// tcpListener is a listener for BIND. Its address may be of any kind.
+type tcpListener interface {
+	net.Listener
 }
 
 // directDestination is a destination that io.Copy lets copy by itself, as *net.TCPConn does.

@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -492,27 +493,6 @@ func (s *session) expectReply(want commandStatus) *net.TCPAddr {
 	return addr
 }
 
-// relay brings a greeted session by CONNECT or BIND to relaying and returns the remote end.
-func (s *session) relay(command commandType) net.Conn {
-	s.t.Helper()
-
-	if command == connect {
-		ls := listenLocal(s.t)
-		s.send(commandTo(connect, ls.Addr().(*net.TCPAddr))...)
-		s.expectReply(succeeded)
-		return accept(s.t, ls)
-	}
-
-	s.send(commandTo(bind, localPeer)...)
-	remote, err := net.Dial("tcp", s.expectReply(succeeded).String())
-	if err != nil {
-		s.t.Fatalf("dial the BIND address: %v", err)
-	}
-	s.t.Cleanup(func() { _ = remote.Close() })
-	s.expectReply(succeeded)
-	return remote
-}
-
 // expectReturn waits until Handle has returned and gives the errors that onError had got by then.
 func (s *session) expectReturn() []error {
 	s.t.Helper()
@@ -607,36 +587,12 @@ func accept(t *testing.T, ls net.Listener) net.Conn {
 	return conn
 }
 
-// bindListener is a listener without deadlines, as Options.Listen may return one.
-type bindListener struct{ net.Listener }
-
-// listenOnce gives a function for Options.Listen and the listener that it returns.
-func listenOnce(t *testing.T) (func() (net.Listener, error), net.Listener) {
-	t.Helper()
-	ls := listenLocal(t)
-	return func() (net.Listener, error) { return bindListener{ls}, nil }, ls
-}
-
 func expectListenerClosed(t *testing.T, ls net.Listener) {
 	t.Helper()
 	_ = ls.(*net.TCPListener).SetDeadline(time.Now())
 	if _, err := ls.Accept(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("the BIND listener is still open: %v", err)
 	}
-}
-
-// newSOCKS5 creates a handler without authentication and, if opts do not say otherwise, with BIND on a local port.
-func newSOCKS5(t *testing.T, opts Options) *SOCKS5 {
-	t.Helper()
-	opts.AllowNoAuth = true
-	if opts.Listen == nil {
-		opts.Listen = func() (net.Listener, error) { return net.Listen("tcp4", "127.0.0.1:0") }
-	}
-	socks5, err := New(opts)
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-	return socks5
 }
 
 // hangingName is a domain name whose resolution does not end, because the resolver of TestMain gives no answer.
@@ -687,16 +643,6 @@ func ownName(t *testing.T, domain string) string {
 func endLookups(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() { time.Sleep(time.Minute) })
-}
-
-// answerNames lets the default resolver find the addresses for every name, without a network.
-// It replaces a global variable, so a test that calls it must not run in parallel with other tests.
-func answerNames(t *testing.T, addresses ...net.IP) {
-	t.Helper()
-	previous := net.DefaultResolver
-	t.Cleanup(func() { net.DefaultResolver = previous })
-
-	net.DefaultResolver = resolverOf(func(string) dnsAnswer { return dnsAnswer{addresses: addresses} })
 }
 
 // dnsAnswer is what a name server knows about a name.
@@ -835,8 +781,6 @@ func newPeerListener() *peerListener {
 	return &peerListener{incoming: make(chan net.Conn, 1000), closed: make(chan struct{})}
 }
 
-func (l *peerListener) listen() (net.Listener, error) { return l, nil }
-
 func (l *peerListener) Accept() (net.Conn, error) {
 	select {
 	case conn := <-l.incoming:
@@ -852,6 +796,14 @@ func (l *peerListener) Close() error {
 }
 
 func (l *peerListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1080} }
+
+// reportedListener is a peerListener that reports the given address.
+type reportedListener struct {
+	*peerListener
+	addr net.Addr
+}
+
+func (l reportedListener) Addr() net.Addr { return l.addr }
 
 type peerConn struct {
 	net.Conn
@@ -893,15 +845,6 @@ func bindToIP(ip net.IP) []byte {
 	return append(msg, 0, 21)
 }
 
-// startBind starts a session of a client that has sent the BIND request.
-func startBind(t *testing.T, socks5 *SOCKS5, request []byte) *session {
-	t.Helper()
-	s := startSession(t, socks5.Handle, clientKinds[0].wrap)
-	s.greet()
-	s.send(request...)
-	return s
-}
-
 // expectNoFurtherReply checks that the client gets nothing more from a session that has ended.
 func (s *session) expectNoFurtherReply() {
 	s.t.Helper()
@@ -925,20 +868,13 @@ type connKind struct {
 	wrap func(net.Conn) net.Conn
 }
 
-var (
-	// endingKinds are connections that can end only their sending direction.
-	endingKinds = []connKind{
-		{"*net.TCPConn", func(c net.Conn) net.Conn { return c }},
-		{"own CloseWrite", func(c net.Conn) net.Conn { return ending{c, c.(*net.TCPConn).CloseWrite} }},
-	}
-	// notEndingKinds are connections that cannot do it.
-	notEndingKinds = []connKind{
-		{"no CloseWrite", func(c net.Conn) net.Conn { return struct{ net.Conn }{c} }},
-		{"failing CloseWrite", func(c net.Conn) net.Conn {
-			return ending{c, func() error { return errors.New("refused by the test") }}
-		}},
-	}
-)
+// notEndingKinds are connections that cannot end only their sending direction.
+var notEndingKinds = []connKind{
+	{"no CloseWrite", func(c net.Conn) net.Conn { return struct{ net.Conn }{c} }},
+	{"failing CloseWrite", func(c net.Conn) net.Conn {
+		return ending{c, func() error { return errors.New("refused by the test") }}
+	}},
+}
 
 // endingConn is a connection that can end its sending direction.
 type endingConn interface {
@@ -1011,20 +947,6 @@ func reset(conn *net.TCPConn) {
 	_ = conn.Close()
 }
 
-// relaying describes a session over real TCP that relays data. The zero values are the defaults.
-type relaying struct {
-	command commandType
-	opts    Options
-	server  func(net.Conn) net.Conn // wraps the connection to the remote server
-}
-
-// relayed is a session with the remote end and the two connections that the proxy holds.
-type relayed struct {
-	*session
-	server *net.TCPConn
-	held   struct{ client, server net.Conn } // to be read after the return of Handle
-}
-
 // wrapListener passes every accepted connection through wrap.
 type wrapListener struct {
 	net.Listener
@@ -1037,74 +959,6 @@ func (l wrapListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	return l.wrap(conn), nil
-}
-
-// open starts the session, nothing has been sent yet.
-func (r relaying) open(t *testing.T) *relayed {
-	t.Helper()
-	res := &relayed{}
-
-	holdServer := func(conn net.Conn) net.Conn {
-		res.held.server = conn
-		if r.server != nil {
-			return r.server(conn)
-		}
-		return conn
-	}
-	r.opts.Connect = func(_ int, addr []byte, port int) (net.Conn, error) {
-		conn, err := net.DialTCP("tcp", nil, &net.TCPAddr{IP: addr, Port: port})
-		if err != nil {
-			return nil, err
-		}
-		return holdServer(conn), nil
-	}
-	r.opts.Listen = func() (net.Listener, error) {
-		ls, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
-		return wrapListener{ls, holdServer}, nil
-	}
-
-	res.session = startSession(t, newSOCKS5(t, r.opts).Handle, func(conn net.Conn) io.ReadWriteCloser {
-		res.held.client = conn
-		return conn
-	})
-	return res
-}
-
-// expectHeldClosed checks that Handle has returned and that the proxy has closed both connections.
-func (r *relayed) expectHeldClosed() []error {
-	r.t.Helper()
-	errs := r.expectReturn()
-	for name, conn := range map[string]net.Conn{"client": r.held.client, "remote server": r.held.server} {
-		if err := conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-			r.t.Errorf("the connection to the %s is still open after the return", name)
-		}
-	}
-	return errs
-}
-
-// expectNormalEnd is expectHeldClosed for a session that has not failed.
-func (r *relayed) expectNormalEnd() {
-	r.t.Helper()
-	if errs := r.expectHeldClosed(); len(errs) > 0 {
-		r.t.Errorf("onError got %q, want no call", errs)
-	}
-}
-
-// forEachRelaying runs the test in parallel after CONNECT and BIND, with the idle limit and without it.
-// Without it the library may relay TCP connections in another way.
-func forEachRelaying(t *testing.T, test func(t *testing.T, r relaying)) {
-	t.Helper()
-	for commandName, command := range map[string]commandType{"CONNECT": connect, "BIND": bind} {
-		for limitName, limit := range map[string]time.Duration{"idle limit": 0, "no idle limit": -1} {
-			t.Run(commandName+", "+limitName, func(t *testing.T) {
-				t.Parallel()
-				test(t, relaying{command: command, opts: Options{IdleTimeout: limit}})
-			})
-		}
-	}
 }
 
 // maskGSSAPI accepts every client and protects data by a mask, so data that bypasses it is visible.
@@ -1152,12 +1006,6 @@ func (s *session) greetGSS() {
 	s.receiveGSS(gssAuthentication, 1)
 	s.send(gssMessage(gssProtection, mask([]byte{1}))...)
 	s.receiveGSS(gssProtection, 1)
-}
-
-// sendGSSCommand sends a command after greetGSS.
-func (s *session) sendGSSCommand(command []byte) {
-	s.t.Helper()
-	s.send(gssMessage(gssEncapsulation, mask(command))...)
 }
 
 // gssClient is the client's end of a connection after the GSSAPI authentication with maskGSSAPI. It sends and receives
@@ -1212,62 +1060,6 @@ type waitKind struct {
 	name string
 	wrap func(net.Conn) io.ReadWriteCloser
 	gss  bool // the client authenticates by GSSAPI
-}
-
-// bindWait describes a session over real TCP in which BIND waits for its peer.
-type bindWait struct {
-	kind waitKind
-}
-
-// waiting is such a session after the first reply.
-type waiting struct {
-	*session
-	listener       net.Listener
-	raw            net.Conn // the client's end without GSSAPI
-	closedAtReturn bool     // the client connection was closed when Handle returned, to be read after that
-}
-
-func (b bindWait) start(t *testing.T) *waiting {
-	t.Helper()
-	w := &waiting{}
-
-	var opts Options
-	opts.Listen, w.listener = listenOnce(t)
-	if b.kind.gss {
-		opts.GSSAPI = func() (GSSAPI, error) { return maskGSSAPI{}, nil }
-	}
-	socks5 := newSOCKS5(t, opts)
-	held := make(chan net.Conn, 1)
-	serve := func(conn io.ReadWriteCloser, onError func(error)) {
-		socks5.Handle(conn, onError)
-		w.closedAtReturn = (<-held).SetDeadline(time.Time{}) != nil
-	}
-	w.session = startSession(t, serve, func(conn net.Conn) io.ReadWriteCloser {
-		held <- conn
-		return b.kind.wrap(conn)
-	})
-	w.raw = w.client
-
-	if b.kind.gss {
-		w.greetGSS()
-		w.client = &gssClient{Conn: w.raw}
-	} else {
-		w.greet()
-	}
-	w.send(commandTo(bind, localPeer)...)
-	w.expectReply(succeeded)
-	return w
-}
-
-// expectReleased checks that Handle has returned after it has closed the client connection and the listener.
-func (w *waiting) expectReleased() []error {
-	w.t.Helper()
-	errs := w.expectReturn()
-	if !w.closedAtReturn {
-		w.t.Errorf("the client connection was still open when Handle returned, onError got %q", errs)
-	}
-	expectListenerClosed(w.t, w.listener)
-	return errs
 }
 
 // exchange is a message of the client and the reply of the proxy.
@@ -1356,20 +1148,104 @@ func (s *session) run(exchanges []exchange) {
 	}
 }
 
-type fakeRWCloser struct {
-	fnWrite func(p []byte) (n int, err error)
-	fnRead  func(p []byte) (n int, err error)
-	fnClose func() error
+// thenClose is Handle in a program that closes the connection afterwards, so the client sees when its session is over.
+func thenClose(svc *SOCKS5) serveFunc {
+	return func(conn io.ReadWriteCloser, onError func(error)) {
+		defer conn.Close() // nolint
+		svc.Handle(conn, onError)
+	}
 }
 
-func (f fakeRWCloser) Write(p []byte) (n int, err error) {
-	return f.fnWrite(p)
+// sendRest lets the client send the last messages in one piece and returns everything that it still gets until its
+// session is over, see thenClose. The proxy may leave a part of the messages unread. The client keeps its own end open.
+func (s *session) sendRest(messages ...[]byte) []byte {
+	s.t.Helper()
+	go func() { _, _ = s.client.Write(bytes.Join(messages, nil)) }()
+	_ = s.client.SetReadDeadline(time.Now().Add(patience))
+	got, err := io.ReadAll(s.client)
+	if err != nil {
+		s.t.Fatalf("the client got %x and then %v, want the end of the session", got, err)
+	}
+	return got
 }
 
-func (f fakeRWCloser) Read(p []byte) (n int, err error) {
-	return f.fnRead(p)
+// relayCase is a way to relay data in memory.
+type relayCase struct {
+	command     commandType
+	idleTimeout time.Duration
 }
 
-func (f fakeRWCloser) Close() error {
-	return f.fnClose()
+// relayCases are all of them: after CONNECT and BIND, with the idle limit and without it.
+var relayCases = map[string]relayCase{
+	"CONNECT, idle limit":    {connect, DefaultIdleTimeout},
+	"CONNECT, no idle limit": {connect, 0},
+	"BIND, idle limit":       {bind, DefaultIdleTimeout},
+	"BIND, no idle limit":    {bind, 0},
+}
+
+// reaching returns the operations of a session in memory that reaches another side by the command, and the end of this
+// side: the server of CONNECT or the peer of BIND, which connects as soon as it can. Its address is namedPeer, and its
+// field other is the end of the proxy. The proxy gets this end from wrap, if there is one.
+func reaching(t *testing.T, command commandType, wrap func(*memoryConn) net.Conn) (*MockOperations, *memoryConn) {
+	t.Helper()
+	operations := NewMockOperations(gomock.NewController(t))
+	remote, proxy := newMemoryConn(t, namedPeer, tcpAddr("192.0.2.1", 1080))
+	var conn net.Conn = proxy
+	if wrap != nil {
+		conn = wrap(proxy)
+	}
+
+	if command == connect {
+		operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, addrType int, addr []byte, port int) (net.Conn, error) {
+				assert.Equal(t, int(ipv4), addrType)
+				assert.Equal(t, []byte(namedPeer.IP.To4()), addr)
+				assert.Equal(t, namedPeer.Port, port)
+				return conn, nil
+			})
+		return operations, remote
+	}
+	listener := newPeerListener()
+	t.Cleanup(func() { _ = listener.Close() }) // ends the wait of a session that the test has given up
+	listener.incoming <- conn
+	operations.EXPECT().Listen().Return(listener, nil)
+	return operations, remote
+}
+
+// reach sends the command and takes its replies. Then the session relays data.
+func (s *session) reach(command commandType) {
+	s.t.Helper()
+	s.send(commandTo(command, namedPeer)...)
+	s.expectReply(succeeded)
+	if command == bind {
+		s.expectReply(succeeded)
+	}
+}
+
+// expectBothClosed checks that Handle has returned and that the proxy has closed its connections to the client and to
+// the other side. All of them are in memory.
+func (s *session) expectBothClosed(client, remote *memoryConn) []error {
+	s.t.Helper()
+	errs := s.expectReturn()
+	for name, conn := range map[string]*memoryConn{"client": client, "other side": remote} {
+		if !conn.other.isClosed() {
+			s.t.Errorf("the connection to the %s is still open after the return", name)
+		}
+	}
+	return errs
+}
+
+// byGSSAPI allows only the authentication by the given implementation of GSSAPI.
+func byGSSAPI(gssapi GSSAPI) map[authMethod]authHandler {
+	return map[authMethod]authHandler{
+		typeGSSAPI: &gssapiAuth{gssapi: func() (GSSAPI, error) { return gssapi, nil }},
+	}
+}
+
+// byAnyLogin allows every login, as loginOptions does, with the given implementation of GSSAPI.
+func byAnyLogin(gssapi GSSAPI) map[authMethod]authHandler {
+	auth := byGSSAPI(gssapi)
+	auth[typeNoAuth] = &noAuth{}
+	auth[typeLogin] = &usernameAuth{authenticator: loginOptions().Authenticate}
+	return auth
 }
