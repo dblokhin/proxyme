@@ -1,6 +1,7 @@
 package proxyme
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -100,6 +102,10 @@ type state struct {
 	method  authHandler        // chosen authenticate method (handler)
 	command commandRequest     // clients validated command to SOCKS5 server
 	status  commandStatus      // server reply/result on command
+
+	// stream is what the client sends after its command, nil until the session starts to read it. From then on
+	// the connection cannot be given back to the caller: only closing it ends the Read that is running.
+	stream io.Reader
 }
 
 type transition func(*state) (transition, error)
@@ -249,30 +255,24 @@ func runConnect(state *state) (transition, error) {
 	}
 	defer conn.Close() // nolint
 
-	bndAddrType, bndAddr, bndPort, err := parseAddress(conn.LocalAddr())
+	reply, err := successReply(conn.LocalAddr())
 	if err != nil {
 		return nil, fmt.Errorf("local address: %w", err)
-	}
-
-	reply := commandReply{
-		rep:         succeeded,
-		rsv:         0,
-		addressType: bndAddrType,
-		addr:        bndAddr,
-		port:        uint16(bndPort), // nolint
 	}
 
 	if err := sendReply(state, reply); err != nil {
 		return nil, err
 	}
 
+	state.stream = state.conn
+
 	return nil, link(state, conn)
 }
 
 // reject ends the command that has failed with err. The client gets a reply with the given status,
-// or ttlExpired if a time limit has expired, or no reply if the session is stopped.
+// or ttlExpired if a time limit has expired, or no reply if the session is stopped or the client has left.
 func reject(state *state, status commandStatus, err error) (transition, error) {
-	if errors.Is(err, errStopped) {
+	if errors.Is(err, errStopped) || errors.Is(err, errLeft) {
 		return nil, err
 	}
 
@@ -282,6 +282,22 @@ func reject(state *state, status commandStatus, err error) (transition, error) {
 	}
 
 	return failCommand, err
+}
+
+// successReply is the reply to a command that has succeeded with the address addr.
+func successReply(addr net.Addr) (commandReply, error) {
+	addrType, ip, port, err := parseAddress(addr)
+	if err != nil {
+		return commandReply{}, err
+	}
+
+	return commandReply{
+		rep:         succeeded,
+		rsv:         0,
+		addressType: addrType,
+		addr:        ip,
+		port:        uint16(port), // nolint
+	}, nil
 }
 
 // sendReply sends a reply to the command.
@@ -381,6 +397,7 @@ func (p peers) accept(ls net.Listener) (net.Conn, error) {
 	}
 }
 
+// defaultBind listens until the expected peer is there. The listener is open only as long as somebody can use it.
 func defaultBind(state *state) (transition, error) {
 	expected, err := expectedPeers(state)
 	if err != nil {
@@ -391,53 +408,55 @@ func defaultBind(state *state) (transition, error) {
 	if err != nil {
 		return reject(state, sockFailure, fmt.Errorf("listen: %w", err))
 	}
-	defer ls.Close() // nolint
+	closeListener := sync.OnceFunc(func() { _ = ls.Close() })
+	defer closeListener()
 
-	bndAddrType, bndIP, bndPort, err := parseAddress(ls.Addr())
+	reply, err := successReply(ls.Addr())
 	if err != nil {
-		state.status = sockFailure
-		return failCommand, fmt.Errorf("local bnd address: %w", err)
+		return reject(state, sockFailure, fmt.Errorf("local bnd address: %w", err))
 	}
 
 	// send first reply
-	reply := commandReply{
-		rep:         succeeded,
-		rsv:         0,
-		addressType: bndAddrType,
-		addr:        bndIP,
-		port:        uint16(bndPort), // nolint
-	}
-
 	if err := sendReply(state, reply); err != nil {
 		return nil, err
 	}
 
-	// accept connection
-	conn, err := await(state, newLimit("bind", state.opts.bindTimeout), func() (net.Conn, error) {
-		return expected.accept(ls)
+	// The direction from the client begins here, its data waits for the peer. A client that leaves
+	// closes the listener, and this ends accept.
+	stream := readAhead(state.conn, closeListener)
+	state.stream = stream
+
+	peer, err := await(state, newLimit("bind", state.opts.bindTimeout), func() (net.Conn, error) {
+		conn, err := expected.accept(ls)
+		if err != nil {
+			return nil, cmp.Or(stream.left(), err)
+		}
+		return conn, nil
 	})
 	if err != nil {
 		return reject(state, sockFailure, fmt.Errorf("listen accept: %w", err))
 	}
-	defer conn.Close() // nolint
 
-	// parse remote addr
-	bndAddrType, bndIP, bndPort, err = parseAddress(conn.RemoteAddr())
-	if err != nil {
-		state.status = sockFailure
-		return failCommand, fmt.Errorf("remote bnd address: %w", err)
+	return servePeer(peer), nil
+}
+
+// servePeer connects the client with the peer that BIND has accepted.
+func servePeer(peer net.Conn) transition {
+	return func(state *state) (transition, error) {
+		defer peer.Close() // nolint
+
+		reply, err := successReply(peer.RemoteAddr())
+		if err != nil {
+			return reject(state, sockFailure, fmt.Errorf("remote bnd address: %w", err))
+		}
+
+		// send second reply (on connect)
+		if err := sendReply(state, reply); err != nil {
+			return nil, err
+		}
+
+		return nil, link(state, peer)
 	}
-
-	// send second reply (on connect)
-	reply.addressType = bndAddrType
-	reply.addr = bndIP
-	reply.port = uint16(bndPort) // nolint
-
-	if err := sendReply(state, reply); err != nil {
-		return nil, err
-	}
-
-	return nil, link(state, conn)
 }
 
 func defaultConnect(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
@@ -480,13 +499,13 @@ func buildDialAddress(addressType int, addr []byte, port int) string {
 }
 
 // link relays data between the client and the remote server. Each direction runs until its own end, the session
-// until both have ended or relaying fails in one of them. The caller closes the remote connection.
+// until both have ended or relaying fails in one of them. The caller closes both connections.
 func link(state *state, remote io.ReadWriter) error {
 	idle := newLimit("idle", state.opts.idleTimeout)
 
 	_, err := await(state, idle, func() (struct{}, error) {
 		ended := make(chan error, 2)
-		go func() { ended <- relay(remote, state.conn, idle) }()
+		go func() { ended <- relay(remote, state.stream, idle) }()
 		go func() { ended <- relay(state.conn, remote, idle) }()
 
 		if err := <-ended; err == nil {
@@ -498,8 +517,6 @@ func link(state *state, remote io.ReadWriter) error {
 	if err != nil {
 		return fmt.Errorf("relay: %w", err)
 	}
-
-	_ = state.conn.Close()
 
 	return nil
 }
