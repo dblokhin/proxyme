@@ -14,32 +14,59 @@ var (
 	errInvalidTokenSize = errors.New("invalid token size")
 )
 
+// A message is one thing for the connection: it is written by one call of Write or not at all, and read in a few
+// parts that never reach beyond its end.
+
+// writeMessage writes a whole message at once.
+func writeMessage(w io.Writer, message []byte) (int64, error) {
+	n, err := w.Write(message)
+	return int64(n), err
+}
+
+// messageReader reads one message part by part. A part must not be longer than what the message is known to have
+// still: what comes after the message belongs to somebody else, or the client sends it only after the answer.
+type messageReader struct {
+	src io.Reader
+	n   int64 // how much of the message has been read
+}
+
+// next returns the next size bytes of the message. The end of src is an ordinary one, io.EOF, only before
+// the first byte of the message, later it is io.ErrUnexpectedEOF.
+func (m *messageReader) next(size int) ([]byte, error) {
+	part := make([]byte, size)
+	n, err := io.ReadFull(m.src, part)
+	m.n += int64(n)
+
+	if err == io.EOF && m.n > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return part, err
+}
+
 type authRequest struct {
 	version uint8
 	methods []authMethod
 }
 
-func (a *authRequest) ReadFrom(r io.Reader) (n int64, err error) {
-	if err = binary.Read(r, binary.BigEndian, &a.version); err != nil {
-		return
-	}
-	n++
+func (a *authRequest) ReadFrom(r io.Reader) (int64, error) {
+	message := messageReader{src: r}
 
-	var size uint8
-	if err = binary.Read(r, binary.BigEndian, &size); err != nil {
-		return
+	head, err := message.next(2)
+	if err != nil {
+		return message.n, err
 	}
-	n++
+	a.version = head[0]
 
-	a.methods = make([]authMethod, size)
-	for i := 0; i < len(a.methods); i++ {
-		if err = binary.Read(r, binary.BigEndian, &a.methods[i]); err != nil {
-			return
-		}
-		n++
+	methods, err := message.next(int(head[1]))
+	if err != nil {
+		return message.n, err
+	}
+	a.methods = make([]authMethod, len(methods))
+	for i, method := range methods {
+		a.methods[i] = authMethod(method)
 	}
 
-	return
+	return message.n, nil
 }
 
 func (a *authRequest) validate() error {
@@ -58,18 +85,8 @@ type authReply struct {
 	method authMethod
 }
 
-func (a authReply) WriteTo(w io.Writer) (n int64, err error) {
-	if err = binary.Write(w, binary.BigEndian, protoVersion); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Write(w, binary.BigEndian, a.method); err != nil {
-		return
-	}
-	n++
-
-	return
+func (a authReply) WriteTo(w io.Writer) (int64, error) {
+	return writeMessage(w, []byte{protoVersion, byte(a.method)})
 }
 
 type commandRequest struct {
@@ -81,56 +98,43 @@ type commandRequest struct {
 	port        uint16
 }
 
-func (c *commandRequest) ReadFrom(r io.Reader) (n int64, err error) {
-	if err = binary.Read(r, binary.BigEndian, &c.version); err != nil {
-		return
-	}
-	n++
+func (c *commandRequest) ReadFrom(r io.Reader) (int64, error) {
+	message := messageReader{src: r}
 
-	// Read CMD and others
-	if err = binary.Read(r, binary.BigEndian, &c.commandType); err != nil {
-		return
+	head, err := message.next(4)
+	if err != nil {
+		return message.n, err
 	}
-	n++
+	c.version = head[0]
+	c.commandType = commandType(head[1])
+	c.rsv = head[2]
+	c.addressType = addressType(head[3])
 
-	if err = binary.Read(r, binary.BigEndian, &c.rsv); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Read(r, binary.BigEndian, &c.addressType); err != nil {
-		return
-	}
-	n++
-
-	// read the string size
-	var size uint8
+	var size int
 	switch c.addressType {
 	case ipv4:
 		size = net.IPv4len
 	case ipv6:
 		size = net.IPv6len
 	case domainName:
-		if err = binary.Read(r, binary.BigEndian, &size); err != nil {
-			return
+		length, err := message.next(1)
+		if err != nil {
+			return message.n, err
 		}
-		n++
+		size = int(length[0])
 	default:
-		return n, errInvalidAddrType
+		// nobody knows how long the rest is
+		return message.n, errInvalidAddrType
 	}
 
-	c.addr = make([]byte, size)
-	if nn, err := io.ReadFull(r, c.addr); err != nil {
-		return n + int64(nn), err
+	rest, err := message.next(size + 2)
+	if err != nil {
+		return message.n, err
 	}
-	n += int64(len(c.addr))
+	c.addr = rest[:size]
+	c.port = binary.BigEndian.Uint16(rest[size:])
 
-	if err = binary.Read(r, binary.BigEndian, &c.port); err != nil {
-		return
-	}
-	n += 2
-
-	return
+	return message.n, nil
 }
 
 func (c *commandRequest) validate() error {
@@ -169,61 +173,32 @@ type commandReply struct {
 	port        uint16
 }
 
-func (r commandReply) WriteTo(w io.Writer) (n int64, err error) {
+func (r commandReply) WriteTo(w io.Writer) (int64, error) {
 	if len(r.addr) > maxDomainSize {
 		return 0, errInvalidAddr
 	}
 
-	if err = binary.Write(w, binary.BigEndian, protoVersion); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Write(w, binary.BigEndian, r.rep); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Write(w, binary.BigEndian, r.rsv); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Write(w, binary.BigEndian, r.addressType); err != nil {
-		return
-	}
-	n++
+	message := []byte{protoVersion, byte(r.rep), r.rsv, byte(r.addressType)}
 
 	switch r.addressType {
 	case ipv4:
 		if len(r.addr) != net.IPv4len {
-			return n, errInvalidAddrType
+			return 0, errInvalidAddrType
 		}
 	case ipv6:
 		if len(r.addr) != net.IPv6len {
-			return n, errInvalidAddrType
+			return 0, errInvalidAddrType
 		}
 	case domainName:
-		size := uint8(len(r.addr)) //nolint:gosec // longer names are refused above
-		if err = binary.Write(w, binary.BigEndian, size); err != nil {
-			return
-		}
-		n++
+		message = append(message, uint8(len(r.addr))) //nolint:gosec // longer names are refused above
 	default:
-		return n, errInvalidAddrType
+		return 0, errInvalidAddrType
 	}
 
-	if _, err = w.Write(r.addr); err != nil {
-		return
-	}
-	n += int64(len(r.addr))
+	message = append(message, r.addr...)
+	message = binary.BigEndian.AppendUint16(message, r.port)
 
-	if err = binary.Write(w, binary.BigEndian, r.port); err != nil {
-		return
-	}
-
-	n += 2
-	return
+	return writeMessage(w, message)
 }
 
 // loginRequest clients request username/passwd authenticate scenario
@@ -233,36 +208,26 @@ type loginRequest struct {
 	password []byte
 }
 
-func (r *loginRequest) ReadFrom(reader io.Reader) (n int64, err error) {
-	if err = binary.Read(reader, binary.BigEndian, &r.version); err != nil {
-		return
-	}
-	n++
+func (r *loginRequest) ReadFrom(reader io.Reader) (int64, error) {
+	message := messageReader{src: reader}
 
-	var size uint8
-	if err = binary.Read(reader, binary.BigEndian, &size); err != nil {
-		return
+	head, err := message.next(2)
+	if err != nil {
+		return message.n, err
 	}
-	n++
+	r.version = head[0]
 
-	r.username = make([]byte, size)
-	if _, err = io.ReadFull(reader, r.username); err != nil {
-		return
+	// the username and the length of the password
+	size := int(head[1])
+	part, err := message.next(size + 1)
+	if err != nil {
+		return message.n, err
 	}
-	n += int64(size) //nolint
+	r.username = part[:size]
 
-	if err = binary.Read(reader, binary.BigEndian, &size); err != nil {
-		return
-	}
-	n++
+	r.password, err = message.next(int(part[size]))
 
-	r.password = make([]byte, size)
-	if _, err = io.ReadFull(reader, r.password); err != nil {
-		return
-	}
-	n += int64(size) //nolint
-
-	return
+	return message.n, err
 }
 
 func (r *loginRequest) validate() error {
@@ -286,23 +251,15 @@ type loginReply struct {
 	status loginStatus
 }
 
-func (l loginReply) WriteTo(w io.Writer) (n int64, err error) {
-	if err = binary.Write(w, binary.BigEndian, subnVersion); err != nil {
-		return
-	}
-	n++
-
-	if err = binary.Write(w, binary.BigEndian, l.status); err != nil {
-		return
-	}
-	n++
-
-	return
+func (l loginReply) WriteTo(w io.Writer) (int64, error) {
+	return writeMessage(w, []byte{subnVersion, byte(l.status)})
 }
 
 const (
 	maxTokenSize  = 1<<16 - 1
 	maxDomainSize = 1<<8 - 1
+
+	gssHeadSize = 4 // version, type and length of the token
 )
 
 // gssapiMessage server/client message
@@ -312,56 +269,32 @@ type gssapiMessage struct {
 	token       []byte
 }
 
-func (m *gssapiMessage) WriteTo(w io.Writer) (n int64, err error) {
+func (m *gssapiMessage) WriteTo(w io.Writer) (int64, error) {
 	if len(m.token) > gssMaxTokenSize {
 		return 0, errInvalidTokenSize
 	}
 
-	if err = binary.Write(w, binary.BigEndian, subnVersion); err != nil {
-		return
-	}
-	n++
+	message := make([]byte, 0, gssHeadSize+len(m.token))
+	message = append(message, subnVersion, m.messageType)
+	message = binary.BigEndian.AppendUint16(message, uint16(len(m.token))) //nolint:gosec // longer ones are refused above
+	message = append(message, m.token...)
 
-	if err = binary.Write(w, binary.BigEndian, m.messageType); err != nil {
-		return
-	}
-	n++
-
-	// nolint
-	if err = binary.Write(w, binary.BigEndian, uint16(len(m.token))); err != nil {
-		return
-	}
-	n += 2
-
-	nn, err := w.Write(m.token)
-
-	return n + int64(nn), err
+	return writeMessage(w, message)
 }
 
-func (m *gssapiMessage) ReadFrom(reader io.Reader) (n int64, err error) {
-	if err = binary.Read(reader, binary.BigEndian, &m.version); err != nil {
-		return
-	}
-	n++
+func (m *gssapiMessage) ReadFrom(reader io.Reader) (int64, error) {
+	message := messageReader{src: reader}
 
-	if err = binary.Read(reader, binary.BigEndian, &m.messageType); err != nil {
-		return
+	head, err := message.next(gssHeadSize)
+	if err != nil {
+		return message.n, err
 	}
-	n++
+	m.version = head[0]
+	m.messageType = head[1]
 
-	var size uint16
-	if err = binary.Read(reader, binary.BigEndian, &size); err != nil {
-		return
-	}
-	n += 2
+	m.token, err = message.next(int(binary.BigEndian.Uint16(head[2:])))
 
-	m.token = make([]byte, size)
-	if _, err = io.ReadFull(reader, m.token); err != nil {
-		return
-	}
-	n += int64(size)
-
-	return
+	return message.n, err
 }
 
 func (m *gssapiMessage) validate(messageType uint8) error {
