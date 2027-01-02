@@ -508,8 +508,10 @@ func link(state *state, remote io.ReadWriter) error {
 		go func() { ended <- relay(remote, state.stream, idle) }()
 		go func() { ended <- relay(state.conn, remote, idle) }()
 
-		if err := <-ended; err == nil {
-			<-ended
+		for range 2 {
+			if err := <-ended; err != nil {
+				break
+			}
 		}
 
 		return struct{}{}, nil
