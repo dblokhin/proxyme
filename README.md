@@ -99,6 +99,9 @@ Check [this](https://github.com/dblokhin/proxyme-server) out to use socks5 serve
 ## Contributing
 We welcome contributions to enhance the functionality and performance of this Socks5 proxy. If you find any bugs or have feature requests, feel free to open an issue or submit a pull request.
 
+Run `make check` before you send a change: it runs everything that the change has to pass, `go vet`, the linter and the tests with the race detector.
+It downloads the right version of the linter into `bin/` by itself. The race detector needs cgo and a C compiler.
+
 ## License
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
 
