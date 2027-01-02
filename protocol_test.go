@@ -490,9 +490,6 @@ func Test_getCommand(t *testing.T) {
 				if !errors.Is(err, errInvalidAddrType) {
 					return fmt.Errorf("got %v, want %v", err, errInvalidAddrType)
 				}
-				if t != nil {
-					return fmt.Errorf("want nil transition")
-				}
 				return nil
 			},
 		},
@@ -592,7 +589,7 @@ func Test_failCommand(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid reply message",
+			name: "unknown address type",
 			args: args{
 				state: &state{
 					command: commandRequest{
@@ -612,10 +609,6 @@ func Test_failCommand(t *testing.T) {
 				},
 			},
 			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, errInvalidAddrType) {
-					return fmt.Errorf("got %v, want %v", err, errInvalidAddrType)
-				}
-
 				if t != nil {
 					return fmt.Errorf("want nil transition")
 				}

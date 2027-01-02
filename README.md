@@ -4,8 +4,8 @@
 [![GoDoc](https://godoc.org/github.com/dblokhin/proxyme?status.svg)](https://godoc.org/github.com/dblokhin/proxyme)
 
 This is an efficient and lightweight implementation of a SOCKS5 Proxy written in pure Go (Golang) without any
-dependencies. The proxy supports key features like CONNECT, BIND, and AUTH (both with and without username/password 
-authentication, and GSSAPI SOCKS5 authentication flow).
+dependencies, only its own tests have some. The proxy supports key features like CONNECT, BIND, and AUTH (both with
+and without username/password authentication, and GSSAPI SOCKS5 authentication flow).
 
 ## Project Status
 This project is currently **active** and maintained. We aim to continually improve its performance and feature set. 
@@ -19,9 +19,11 @@ with the exception of the UDP ASSOCIATE command, which may be implemented in the
 - **Custom CONNECT**: Allows creating customs tunnels to destination server. The connection may have any local address:
   if it is not a TCP address with a valid IP, the client gets `0.0.0.0:0` in the successful reply.
 - **BIND command**: Allows an incoming connection from the host that the client has named in its request.
-  The IP address of the peer is compared, its port is not. Connections from other addresses are closed while BIND goes
-  on waiting. The address `0.0.0.0` or `::` turns the check off for this request. A domain name is resolved by the proxy
-  itself with the resolver of the system, also if `Connect` is specified.
+  The IP address of the peer is compared, its port is not, so the request may also name port 0. Connections from other
+  addresses are closed while BIND goes on waiting. The address `0.0.0.0` or `::` turns the check off for this request.
+  A domain name is resolved by the proxy itself with the resolver of the system, also if `Connect` is specified.
+- **Replies to refused commands**: a client whose command cannot be carried out, for example because of an unknown
+  address type, gets a reply with the reason. The documentation of `Handle` lists the reasons and their order.
 - **AUTH support**:
     - No authentication (anonymous access);
     - Username/Password authentication (rfc1929);

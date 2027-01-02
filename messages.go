@@ -12,6 +12,7 @@ var (
 	errInvalidAddrType  = errors.New("invalid address type")
 	errInvalidAddr      = errors.New("invalid address")
 	errInvalidTokenSize = errors.New("invalid token size")
+	errEmptyName        = fmt.Errorf("%w: empty domain name", ErrHostUnreachable)
 )
 
 // A message is one thing for the connection: it is written by one call of Write or not at all, and read in a few
@@ -137,29 +138,34 @@ func (c *commandRequest) ReadFrom(r io.Reader) (int64, error) {
 	return message.n, nil
 }
 
+// validate returns the first reason why the command cannot be carried out, as far as the command itself shows it.
 func (c *commandRequest) validate() error {
 	if c.version != protoVersion {
 		return fmt.Errorf("invalid command.version: %d", c.version)
+	}
+
+	if !c.addressType.known() {
+		return fmt.Errorf("%w: %d", errInvalidAddrType, c.addressType)
 	}
 
 	if c.rsv != 0 {
 		return fmt.Errorf("invalid command.rsv: %d", c.rsv)
 	}
 
-	switch c.addressType {
-	case ipv4, ipv6, domainName:
-	default:
-		return fmt.Errorf("%w: %d", errInvalidAddrType, c.addressType)
-	}
-
-	if len(c.addr) == 0 ||
-		(c.addressType == ipv4 && len(c.addr) != net.IPv4len) ||
+	if (c.addressType == ipv4 && len(c.addr) != net.IPv4len) ||
 		(c.addressType == ipv6 && len(c.addr) != net.IPv6len) {
-		return fmt.Errorf("invalid addr: %d %q", c.addressType, string(c.addr))
+		return fmt.Errorf("%w: %d %q", errInvalidAddr, c.addressType, string(c.addr))
 	}
 
-	if c.port == 0 {
-		return fmt.Errorf("invalid port: %d", c.port)
+	// Only CONNECT goes to the destination. BIND judges the address when it looks for its peer and does not need
+	// the port, and the other commands are not offered, whatever their destination is.
+	if c.commandType == connect {
+		if len(c.addr) == 0 {
+			return errEmptyName
+		}
+		if c.port == 0 {
+			return fmt.Errorf("invalid port: %d", c.port)
+		}
 	}
 
 	return nil

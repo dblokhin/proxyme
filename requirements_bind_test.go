@@ -13,7 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"go.uber.org/mock/gomock"
 )
 
 // The tests of whom BIND connects the client with. A "stranger" is a peer that connects from another address
@@ -210,6 +213,77 @@ func TestBind_nameThatIsAddressStandsForIt(t *testing.T) {
 			expectClosed(t, "stranger", ls.connect(t, tcpAddr("10.9.9.9", 20)))
 			expected := tcpAddr(name, 20)
 			s.expectPeer(ls.connect(t, expected), expected)
+		})
+	}
+}
+
+// BIND with port 0 works as with any other port, for every type of address: the client gets the first reply, strangers are
+// disconnected, and the expected peer is accepted whatever port it connects from. Then data is relayed both ways.
+// Reason: the port is not compared, and a client may not know from which one its peer connects.
+// Source: issue #18.
+//
+// Each session runs in a bubble of synctest over connections in memory.
+func TestBind_portZero(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		to address
+	}
+	type mockSet struct {
+		operations *MockOperations
+		listener   *peerListener
+	}
+
+	const host = "peer.example"
+	stranger := tcpAddr("10.9.9.9", 20)
+	listens := func(t *testing.T) mockSet {
+		ms := mockSet{NewMockOperations(gomock.NewController(t)), newPeerListener()}
+		ms.operations.EXPECT().Listen().Return(ms.listener, nil)
+		return ms
+	}
+	resolvesAndListens := func(t *testing.T) mockSet {
+		ms := listens(t)
+		ms.operations.EXPECT().Resolve(gomock.Any(), host).Return([]net.IP{net.IPv4(10, 1, 2, 3)}, nil)
+		return ms
+	}
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		peer       *net.TCPAddr
+		anyPeer    bool // there are no strangers
+	}{
+		"IPv4": {args{address{addrType: ipv4, addr: []byte{10, 1, 2, 3}}}, listens, tcpAddr("10.1.2.3", 20), false},
+		"IPv6": {args{address6}, listens, &net.TCPAddr{IP: address6.addr, Port: 20}, false},
+		"domain name": {args{address{addrType: domainName, addr: []byte(host)}}, resolvesAndListens,
+			tcpAddr("10.1.2.3", 20), false},
+		"address as a name": {args{address{addrType: domainName, addr: []byte("10.1.2.3")}}, listens,
+			tcpAddr("10.1.2.3", 20), false},
+		"0.0.0.0": {args{anyIPv4}, listens, stranger, true},
+		"::":      {args{anyIPv6}, listens, stranger, true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms := tt.setupMocks(t)
+				svc := &SOCKS5{
+					auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect: ms.operations.Connect,
+					listen:  ms.operations.Listen,
+					resolve: ms.operations.Resolve,
+				}
+
+				s := startUnbufferedSession(t, svc.Handle, clientKinds[0].wrap)
+				s.greet()
+				s.send(append([]byte{5, byte(bind), 0}, destination(tt.args.to, 0)...)...)
+				s.expectReply(succeeded)
+				if !tt.anyPeer {
+					expectClosed(t, "stranger", ms.listener.connect(t, stranger))
+				}
+				s.expectPeer(ms.listener.connect(t, tt.peer), tt.peer)
+			})
 		})
 	}
 }
