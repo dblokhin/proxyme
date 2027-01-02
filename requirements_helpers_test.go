@@ -3,8 +3,10 @@ package proxyme
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -90,6 +92,87 @@ func startUnbufferedSession(t *testing.T, serve serveFunc, wrap func(net.Conn) i
 	t.Helper()
 	client, proxy := net.Pipe()
 	return runSession(t, serve, client, proxy, wrap)
+}
+
+// memoryConn is one end of a connection in memory, for tests in a bubble of testing/synctest: the fake clock stands still
+// while a goroutine waits for a real connection. It behaves as net.Pipe does, so a Write waits until the other end has
+// read everything. Unlike net.Pipe it can end only its sending direction, has the addresses that the test gives it, and
+// knows whether it was closed by its own holder. A deadline cannot tell this: net.Pipe refuses it also if only the other
+// end is closed.
+type memoryConn struct {
+	in, out       net.Conn // one net.Pipe for each direction
+	local, remote net.Addr
+	other         *memoryConn
+	closeOnce     sync.Once
+	closed        chan struct{} // closed by Close of this end
+}
+
+// newMemoryConn returns both ends of a connection, the cleanup of the test closes them. The first end has the address
+// local, the second one the address remote. A test of CONNECT gives one end to the proxy as the result of connect
+// and is the remote server at the other one.
+func newMemoryConn(t *testing.T, local, remote net.Addr) (*memoryConn, *memoryConn) {
+	t.Helper()
+	firstIn, secondOut := net.Pipe()
+	secondIn, firstOut := net.Pipe()
+	first := &memoryConn{in: firstIn, out: firstOut, local: local, remote: remote, closed: make(chan struct{})}
+	second := &memoryConn{in: secondIn, out: secondOut, local: remote, remote: local, closed: make(chan struct{})}
+	first.other, second.other = second, first
+	t.Cleanup(func() {
+		_ = first.Close()
+		_ = second.Close()
+	})
+	return first, second
+}
+
+func (c *memoryConn) Read(p []byte) (int, error)         { return c.in.Read(p) }
+func (c *memoryConn) Write(p []byte) (int, error)        { return c.out.Write(p) }
+func (c *memoryConn) CloseWrite() error                  { return c.out.Close() }
+func (c *memoryConn) LocalAddr() net.Addr                { return c.local }
+func (c *memoryConn) RemoteAddr() net.Addr               { return c.remote }
+func (c *memoryConn) SetReadDeadline(at time.Time) error { return c.in.SetReadDeadline(at) }
+
+func (c *memoryConn) SetWriteDeadline(at time.Time) error { return c.out.SetWriteDeadline(at) }
+
+func (c *memoryConn) SetDeadline(at time.Time) error {
+	return errors.Join(c.SetReadDeadline(at), c.SetWriteDeadline(at))
+}
+
+func (c *memoryConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return errors.Join(c.in.Close(), c.out.Close())
+}
+
+// isClosed tells whether the holder of this end has closed it.
+func (c *memoryConn) isClosed() bool { return isClosed(c.closed) }
+
+// isClosed tells whether a channel that never gets a value is closed.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// startMemorySession is startSession on a connection in memory. The client of the session is a *memoryConn, its field
+// other is the end of the proxy.
+func startMemorySession(t *testing.T, serve serveFunc, wrap func(net.Conn) io.ReadWriteCloser) *session {
+	t.Helper()
+	client, proxy := newMemoryConn(t, tcpAddr("192.0.2.10", 40000), tcpAddr("192.0.2.1", 1080))
+	return runSession(t, serve, client, proxy, wrap)
+}
+
+// expectAfter checks on the fake clock that event is over exactly after the time d from now on. event waits for
+// something that the proxy does. 0 means at once.
+func expectAfter(t *testing.T, d time.Duration, event func()) {
+	t.Helper()
+	start := time.Now()
+	time.Sleep(d - 1) // event itself may wait no longer than patience
+	event()
+	if passed := time.Since(start); passed != d {
+		t.Fatalf("it took %v, want exactly %v", passed, d)
+	}
 }
 
 func runSession(t *testing.T, serve serveFunc, client, proxy net.Conn,
@@ -341,6 +424,148 @@ func hangResolver(t *testing.T) <-chan struct{} {
 	return started
 }
 
+// TestMain gives all tests one resolver of the system, so that none of them needs a network or has to replace the global
+// variable while others use it. The resolver answers by the name:
+//   - peer.example and every name beneath it have the addresses systemAddresses,
+//   - hanging.example and every name beneath it never get an answer,
+//   - all other names do not exist.
+//
+// Two lookups of the same name at the same time share one query, which does not work across bubbles of testing/synctest.
+// So each test takes a name of its own from ownName.
+func TestMain(m *testing.M) {
+	net.DefaultResolver = resolverOf(func(name string) dnsAnswer {
+		beneath := func(domain string) bool { return name == domain || strings.HasSuffix(name, "."+domain) }
+		switch {
+		case beneath(knownName):
+			return dnsAnswer{addresses: systemAddresses}
+		case beneath(hangingName):
+			return dnsAnswer{none: true}
+		default:
+			return dnsAnswer{unknownName: true}
+		}
+	})
+	// The package net creates a channel at its first lookup and keeps it. If this happened in a bubble, a lookup outside
+	// of it would end the program.
+	_, _ = net.DefaultResolver.LookupIP(context.Background(), "ip", "first-lookup.example")
+
+	m.Run()
+}
+
+// knownName is a domain name that the resolver of TestMain knows, its addresses are systemAddresses.
+const knownName = "peer.example"
+
+var systemAddresses = []net.IP{net.IPv4(10, 1, 2, 3), net.IPv4(10, 1, 2, 4), net.ParseIP("2001:db8::1")}
+
+// ownName returns a name beneath domain that no other test uses.
+func ownName(t *testing.T, domain string) string {
+	t.Helper()
+	hash := fnv.New64a()
+	_, _ = hash.Write([]byte(t.Name()))
+	return fmt.Sprintf("t%x.%s", hash.Sum64(), domain)
+}
+
+// endLookups lets the lookups that a test in a bubble has interrupted come to their end: the query of an interrupted
+// lookup goes on in the background until the resolver gives it up. Call it at the beginning of the test.
+func endLookups(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { time.Sleep(time.Minute) })
+}
+
+// answerNames lets the default resolver find the addresses for every name, without a network.
+// It replaces a global variable, so a test that calls it must not run in parallel with other tests.
+func answerNames(t *testing.T, addresses ...net.IP) {
+	t.Helper()
+	previous := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = previous })
+
+	net.DefaultResolver = resolverOf(func(string) dnsAnswer { return dnsAnswer{addresses: addresses} })
+}
+
+// dnsAnswer is what a name server knows about a name.
+type dnsAnswer struct {
+	addresses   []net.IP
+	unknownName bool // the name does not exist
+	none        bool // the server does not answer
+}
+
+// resolverOf returns a resolver whose name server is in memory and answers by find.
+func resolverOf(find func(name string) dnsAnswer) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				for answerQuery(server, find) == nil {
+				}
+			}()
+			return client, nil
+		},
+	}
+}
+
+// answerQuery answers one DNS query for A or AAAA records on a stream connection, see RFC 1035.
+func answerQuery(conn io.ReadWriter, find func(name string) dnsAnswer) error {
+	const (
+		headerLen = 12
+		typeA     = 1
+		typeAAAA  = 28
+	)
+	var size uint16
+	if err := binary.Read(conn, binary.BigEndian, &size); err != nil {
+		return err
+	}
+	query := make([]byte, size)
+	if _, err := io.ReadFull(conn, query); err != nil {
+		return err
+	}
+
+	var labels []string
+	end := headerLen
+	for query[end] != 0 {
+		next := end + int(query[end]) + 1
+		labels = append(labels, string(query[end+1:next]))
+		end = next
+	}
+	end += 5 // the last label, type and class
+	queryType := binary.BigEndian.Uint16(query[end-4:])
+
+	found := find(strings.Join(labels, "."))
+	if found.none {
+		return nil
+	}
+
+	var (
+		count   uint16
+		records []byte
+		status  byte = 0x80 // no error
+	)
+	if found.unknownName {
+		status = 0x83
+	}
+	for _, address := range found.addresses {
+		recordType, data := uint16(typeAAAA), []byte(address.To16())
+		if v4 := address.To4(); v4 != nil {
+			recordType, data = typeA, v4
+		}
+		if recordType != queryType {
+			continue
+		}
+		count++
+		records = append(records, 0xc0, headerLen) // the name of the question
+		records = binary.BigEndian.AppendUint16(records, recordType)
+		records = append(records, 0, 1, 0, 0, 0, 60) // class IN, 60 s
+		records = binary.BigEndian.AppendUint16(records, uint16(len(data)))
+		records = append(records, data...)
+	}
+
+	answer := append([]byte{query[0], query[1], 0x81, status, 0, 1}, byte(count>>8), byte(count), 0, 0, 0, 0)
+	answer = append(answer, query[headerLen:end]...)
+	answer = append(answer, records...)
+	_, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(answer))), answer...))
+	return err
+}
+
 // shortLimit is a limit that a test waits for.
 const shortLimit = 200 * time.Millisecond
 
@@ -430,6 +655,15 @@ func (l *peerListener) connect(t *testing.T, from net.Addr) net.Conn {
 		_ = proxy.Close()
 	})
 	l.incoming <- peerConn{proxy, from}
+	return peer
+}
+
+// dial is connect with a connection that can end only its sending direction, as TCP connections can. The field other of
+// the result is the end of the proxy.
+func (l *peerListener) dial(t *testing.T, from net.Addr) *memoryConn {
+	t.Helper()
+	peer, proxy := newMemoryConn(t, from, l.Addr())
+	l.incoming <- proxy
 	return peer
 }
 
@@ -539,7 +773,7 @@ func pattern(size int) []byte {
 // truncated reports the end of the stream as a failure, as tls.Conn does without a closing message.
 type truncated struct{ ending }
 
-func truncate(c net.Conn) truncated { return truncated{ending{c, c.(*net.TCPConn).CloseWrite}} }
+func truncate(c net.Conn) truncated { return truncated{ending{c, c.(endingConn).CloseWrite}} }
 
 func (c truncated) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
@@ -775,7 +1009,7 @@ func (c *gssClient) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *gssClient) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
+func (c *gssClient) CloseWrite() error { return c.Conn.(endingConn).CloseWrite() }
 
 // waitKind is a kind of client whose BIND waits.
 type waitKind struct {
