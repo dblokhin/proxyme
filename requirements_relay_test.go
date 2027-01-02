@@ -1,125 +1,87 @@
 package proxyme
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
-// startProxy runs a SOCKS5 proxy on a local TCP port and returns its address.
-func startProxy(t *testing.T, opts Options) string {
-	t.Helper()
+// Most sessions of these tests run in a bubble of testing/synctest over connections in memory. So a limit has the size
+// that users have and is measured exactly, "at once" means without any time, and time.Sleep only passes time on the fake
+// clock. What only real TCP can show runs on real connections: a reset, data that is not sent yet when a connection is
+// closed, the end of one direction of a socket, and relaying by the kernel, which the library may use without an idle
+// limit. Such a test waits for events, its deadlines only guard against hanging. All tests are meant to be run with -race.
 
-	socks5, err := New(opts)
-	if err != nil {
-		t.Fatalf("new: %v", err)
+// lastPart is how much data a receiver holds back to keep it on its way through the proxy. It fits into the buffers.
+const lastPart = 1 << 20
+
+// receiveLate reads everything from conn like io.ReadAll, but takes the last part of the size bytes only after ended is
+// closed. It may run in its own goroutine.
+func receiveLate(conn net.Conn, size int, ended <-chan struct{}) ([]byte, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(patience))
+	data := make([]byte, size-lastPart)
+	if _, err := io.ReadFull(conn, data); err != nil {
+		return nil, err
 	}
-
-	ls, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	select {
+	case <-ended:
+	case <-time.After(patience):
+		return nil, errors.New("the other side cannot finish sending")
 	}
-	t.Cleanup(func() { _ = ls.Close() })
-
-	go func() {
-		for {
-			conn, err := ls.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				socks5.Handle(conn, nil)
-			}()
-		}
-	}()
-
-	return ls.Addr().String()
-}
-
-// dialThroughProxy connects to target by the CONNECT command without authentication.
-func dialThroughProxy(t *testing.T, proxy string, target *net.TCPAddr) *net.TCPConn {
-	t.Helper()
-
-	conn, err := net.Dial("tcp", proxy)
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-
-	exchange := func(request []byte, replySize int) []byte {
-		if _, err := conn.Write(request); err != nil {
-			t.Fatalf("write to proxy: %v", err)
-		}
-		reply := make([]byte, replySize)
-		if _, err := io.ReadFull(conn, reply); err != nil {
-			t.Fatalf("read from proxy: %v", err)
-		}
-		return reply
-	}
-
-	exchange([]byte{protoVersion, 1, uint8(typeNoAuth)}, 2)
-
-	request := []byte{protoVersion, uint8(connect), 0, uint8(ipv4)}
-	request = append(request, target.IP.To4()...)
-	request = append(request, byte(target.Port>>8), byte(target.Port))
-	if reply := exchange(request, 10); reply[1] != uint8(succeeded) {
-		t.Fatalf("connect status: %d", reply[1])
-	}
-
-	return conn.(*net.TCPConn)
+	_ = conn.SetReadDeadline(time.Now().Add(patience))
+	rest, err := io.ReadAll(conn)
+	return append(data, rest...), err
 }
 
 // A client may close its connection right after sending. Everything it has sent
 // must reach the remote server, even if the server reads slower than the client writes.
 func TestConnect_deliversAllDataAfterClientClose(t *testing.T) {
-	const total = 16 << 20
+	t.Parallel()
 
-	ls, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+	tests := map[string]struct {
+		check func(t *testing.T, s *openTunnel)
+	}{
+		"server has not finished sending": {func(t *testing.T, s *openTunnel) {
+			data, sent, closed := pattern(16<<20), make(chan error, 1), make(chan struct{})
+			_ = s.client.SetWriteDeadline(time.Now().Add(patience))
+			go func() {
+				defer close(closed)
+				_, err := s.client.Write(data)
+				sent <- errors.Join(err, s.client.Close())
+			}()
+
+			got, err := receiveLate(s.server, len(data), closed)
+			require.NoError(t, err, "the remote server got %d bytes", len(got))
+			require.NoError(t, <-sent, "send and close")
+			expectSame(t, got, data)
+		}},
+		// With the close of the client both directions have ended, so the proxy closes the connection to the server while
+		// all data is still on its side.
+		"server has finished sending": {func(t *testing.T, s *openTunnel) {
+			endFirst(t, s.server, s.client.(endingConn))
+			data := pattern(lastPart)
+			_ = s.client.SetWriteDeadline(time.Now().Add(patience))
+			_, err := s.client.Write(data)
+			require.NoError(t, err, "client write")
+			require.NoError(t, s.client.Close())
+
+			s.expectReturn() // the server has read nothing before
+			expectStream(t, s.server, data)
+		}},
 	}
-	defer ls.Close()
 
-	type result struct {
-		n   int64
-		err error
-	}
-	received := make(chan result, 1)
-
-	go func() {
-		conn, err := ls.Accept()
-		if err != nil {
-			received <- result{err: err}
-			return
+	for limitName, limit := range map[string]time.Duration{"idle limit": 0, "no idle limit": -1} {
+		for name, tt := range tests {
+			tunnel{command: connect, overTCP: true, idleTimeout: limit}.run(t, name+", "+limitName,
+				func(t *testing.T, o tunnel) { tt.check(t, o.open(t)) })
 		}
-		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-
-		time.Sleep(300 * time.Millisecond) // let the buffers fill up
-		n, err := io.Copy(io.Discard, conn)
-		received <- result{n, err}
-	}()
-
-	proxy := startProxy(t, Options{AllowNoAuth: true})
-	client := dialThroughProxy(t, proxy, ls.Addr().(*net.TCPAddr))
-
-	if _, err := client.Write(make([]byte, total)); err != nil {
-		t.Fatalf("client write: %v", err)
-	}
-	if err := client.Close(); err != nil {
-		t.Fatalf("client close: %v", err)
-	}
-
-	got := <-received
-	if got.err != nil || got.n != total {
-		t.Fatalf("remote received %d of %d bytes, err: %v", got.n, total, got.err)
 	}
 }
 
@@ -127,54 +89,46 @@ func TestConnect_deliversAllDataAfterClientClose(t *testing.T) {
 // direction while the session relays data: it has nothing more to send (a TCP FIN), but it can still read.
 // Source of all of them: issue #7. "Follows" and "chosen by the agents" in their comments refer to it.
 
-// forEachFirst runs the test for the client and for the remote server as the side that finishes sending first.
-func forEachFirst(t *testing.T, test func(t *testing.T, clientFirst bool)) {
-	t.Helper()
-	t.Run("client first", func(t *testing.T) { test(t, true) })
-	t.Run("remote server first", func(t *testing.T) { test(t, false) })
-}
+// firstSides tells for each name whether the client is the side that finishes sending first.
+var firstSides = map[string]bool{"client first": true, "remote server first": false}
 
 // endFirst lets the first side finish sending and checks that the second one learns it.
-func endFirst(t *testing.T, first, second *net.TCPConn) {
+func endFirst(t *testing.T, first, second endingConn) {
 	t.Helper()
-	if err := first.CloseWrite(); err != nil {
-		t.Fatalf("close write: %v", err)
-	}
+	require.NoError(t, first.CloseWrite())
 	expectStream(t, second, nil)
 }
 
 // A client that has finished sending still gets the whole answer, with the default options and the default connect.
 // Reason: protocols that mark the end of a request by the end of the stream lose the answer otherwise.
 // Source: follows.
+//
+// The handler comes from New, because New chooses the defaults.
 func TestHalfClose_clientGetsAnswerAfterEndOfRequest(t *testing.T) {
-	socks5, err := New(Options{AllowNoAuth: true})
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-	s := startSession(t, socks5.Handle, clientKinds[0].wrap)
+	t.Parallel()
+
+	svc, err := New(Options{AllowNoAuth: true})
+	require.NoError(t, err)
+	target := listenLocal(t)
+
+	s := startSession(t, svc.Handle, clientKinds[0].wrap)
 	s.greet()
-	server := s.relay(connect).(*net.TCPConn)
+	s.send(commandTo(connect, target.Addr().(*net.TCPAddr))...)
+	s.expectReply(succeeded)
+	server := accept(t, target)
 
-	if err := sendAndEnd(s.client.(*net.TCPConn), []byte("request")); err != nil {
-		t.Fatalf("send the request: %v", err)
-	}
+	require.NoError(t, sendAndEnd(s.client.(endingConn), []byte("request")))
 	expectStream(t, server, []byte("request"))
-	time.Sleep(300 * time.Millisecond) // the server computes its answer
 
-	answer := pattern(1 << 20)
-	sent := make(chan error, 1)
+	answer, sent := pattern(1<<20), make(chan error, 1)
+	_ = server.SetWriteDeadline(time.Now().Add(patience))
 	go func() {
-		_ = server.SetWriteDeadline(time.Now().Add(patience))
 		_, err := server.Write(answer)
 		sent <- errors.Join(err, server.Close())
 	}()
 	expectStream(t, s.client, answer)
-	if err := <-sent; err != nil {
-		t.Errorf("send the answer: %v", err)
-	}
-	if errs := s.expectReturn(); len(errs) > 0 {
-		t.Errorf("onError got %q, want no call", errs)
-	}
+	require.NoError(t, <-sent, "send the answer")
+	require.Empty(t, s.expectReturn(), "onError was called")
 }
 
 // When one side ends its sending direction during relaying, after CONNECT or BIND, and goes on reading, the other
@@ -192,46 +146,47 @@ func TestHalfClose_clientGetsAnswerAfterEndOfRequest(t *testing.T) {
 // Reason: it is the normal end of a session.
 // Source: follows.
 func TestHalfClose_otherDirectionGoesOn(t *testing.T) {
-	test := func(t *testing.T, r relaying, clientFirst bool) {
-		t.Parallel()
-		s := r.start(t)
-		first, second := s.ends(clientFirst)
-		early, late := []byte("request"), pattern(1<<20)
+	t.Parallel()
+	early, late := []byte("request"), pattern(1<<20)
 
-		if err := sendAndEnd(first, early); err != nil {
-			t.Fatalf("send first: %v", err)
+	// Both connections are *net.TCPConn. Here the late data is still on its way when the proxy closes them.
+	for name, o := range tunnels(true) {
+		for firstName, clientFirst := range firstSides {
+			o.run(t, "real TCP, "+name+", "+firstName, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				first, second := s.ends(clientFirst)
+				passOn(t, first, second, early)
+				require.NoError(t, sendAndEnd(second, late))
+				s.expectFinished() // the first side has read nothing before
+				expectStream(t, first, late)
+			})
 		}
-		expectStream(t, second, early)
-		time.Sleep(shortLimit)
-
-		sent := make(chan error, 1)
-		go func() { sent <- sendAndEnd(second, late) }()
-		expectStream(t, first, late)
-		if err := <-sent; err != nil {
-			t.Errorf("send second: %v", err)
-		}
-		s.expectNormalEnd()
 	}
 
-	forEachRelaying(t, func(t *testing.T, r relaying) {
-		for _, passes := range endingKinds {
-			for _, from := range clientKinds {
-				t.Run("from client, "+from.name+", to "+passes.name, func(t *testing.T) {
-					r := r
-					r.client, r.server = from.wrap, passes.wrap
-					test(t, r, true)
-				})
-			}
-			for _, from := range append(endingKinds[:1:1], notEndingKinds...) {
-				t.Run("from remote server, "+from.name+", to "+passes.name, func(t *testing.T) {
-					r := r
-					r.client = func(c net.Conn) io.ReadWriteCloser { return passes.wrap(c) }
-					r.server = from.wrap
-					test(t, r, false)
-				})
-			}
+	// In memory the connection that passes the end on has a CloseWrite of its own.
+	goesOn := func(clientFirst bool) func(t *testing.T, o tunnel) {
+		return func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			first, second := s.ends(clientFirst)
+			passOn(t, first, second, early)
+			time.Sleep(DefaultIdleTimeout / 2)
+			passOn(t, second, first, late)
+			s.expectFinished()
 		}
-	})
+	}
+	for name, o := range tunnels(false) {
+		for _, from := range clientKinds {
+			o := o
+			o.client = from.wrap
+			o.run(t, name+", from client, "+from.name, goesOn(true))
+		}
+		ends := connKind{"own CloseWrite", func(c net.Conn) net.Conn { return c }}
+		for _, from := range append([]connKind{ends}, notEndingKinds...) {
+			o := o
+			o.server = from.wrap
+			o.run(t, name+", from remote server, "+from.name, goesOn(false))
+		}
+	}
 }
 
 // If both sides finish sending while much data is on its way in both directions, all of it is delivered first.
@@ -239,36 +194,41 @@ func TestHalfClose_otherDirectionGoesOn(t *testing.T) {
 // Reason: it is the normal end of a session, whichever side finishes first.
 // Source: follows.
 func TestHalfClose_bothSidesAtTheSameTime(t *testing.T) {
-	forEachRelaying(t, func(t *testing.T, r relaying) {
-		s := r.start(t)
-		client, server := s.ends(true)
-		upload, download := pattern(8<<20), pattern(6<<20)
+	t.Parallel()
 
-		sent := make(chan error, 2)
-		go func() { sent <- sendAndEnd(client, upload) }()
-		go func() { sent <- sendAndEnd(server, download) }()
-		time.Sleep(shortLimit) // let the buffers fill up
+	for name, o := range tunnels(true) {
+		o.run(t, name, func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			client, server := s.ends(true)
+			upload, download := pattern(8<<20), pattern(6<<20)
 
-		received := make(chan error, 1)
-		go func() {
-			_ = server.SetReadDeadline(time.Now().Add(patience))
-			got, err := io.ReadAll(server)
-			if err == nil && !bytes.Equal(got, upload) {
-				err = errors.New("the data differs")
-			}
-			received <- err
-		}()
-		expectStream(t, client, download)
-		if err := <-received; err != nil {
-			t.Errorf("the remote server did not get the upload: %v", err)
-		}
-		for range 2 {
-			if err := <-sent; err != nil {
-				t.Errorf("send: %v", err)
-			}
-		}
-		s.expectNormalEnd()
-	})
+			var uploadErr, downloadErr error // to be read after bothEnded is closed
+			var senders sync.WaitGroup
+			senders.Go(func() { uploadErr = sendAndEnd(client, upload) })
+			senders.Go(func() { downloadErr = sendAndEnd(server, download) })
+			bothEnded := make(chan struct{})
+			go func() {
+				senders.Wait()
+				close(bothEnded)
+			}()
+
+			var uploaded []byte
+			received := make(chan error, 1)
+			go func() {
+				var err error
+				uploaded, err = receiveLate(server, len(upload), bothEnded)
+				received <- err
+			}()
+			downloaded, err := receiveLate(client, len(download), bothEnded)
+			require.NoError(t, err, "the client did not get the download")
+			expectSame(t, downloaded, download)
+			require.NoError(t, <-received, "the remote server did not get the upload")
+			expectSame(t, uploaded, upload)
+			require.NoError(t, uploadErr, "send the upload")
+			require.NoError(t, downloadErr, "send the download")
+			s.expectFinished()
+		})
+	}
 }
 
 // If relaying fails in one direction, which is anything but the end of the stream, the session ends without waiting
@@ -278,57 +238,64 @@ func TestHalfClose_bothSidesAtTheSameTime(t *testing.T) {
 // must not stay.
 // Source: chosen by the agents.
 func TestHalfClose_failureEndsSession(t *testing.T) {
+	t.Parallel()
+
 	// The side that fails is called broken, the other one only waits.
-	tests := []struct {
-		name     string
-		truncate bool // the proxy sees the end of the broken side as a failure
-		act      func(t *testing.T, broken, other *net.TCPConn)
+	sides := map[string]bool{"client": true, "remote server": false}
+	fails := func(clientBroken bool, act func(t *testing.T, broken, other endingConn)) func(t *testing.T, o tunnel) {
+		return func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			expectRelayed(t, s.client, s.server)
+			expectRelayed(t, s.server, s.client)
+
+			broken, other := s.ends(clientBroken)
+			act(t, broken, other)
+			if o.overTCP {
+				s.expectReleased()
+				return
+			}
+			expectAfter(t, 0, func() { s.expectReleased() })
+		}
+	}
+
+	tests := map[string]struct {
+		act func(t *testing.T, broken, other endingConn)
 	}{
-		{name: "reset", act: func(_ *testing.T, broken, _ *net.TCPConn) { reset(broken) }},
-		{name: "reset after the other side has finished", act: func(t *testing.T, broken, other *net.TCPConn) {
+		"reset": {func(_ *testing.T, broken, _ endingConn) { reset(broken.(*net.TCPConn)) }},
+		"reset after the other side has finished": {func(t *testing.T, broken, other endingConn) {
 			endFirst(t, other, broken)
-			reset(broken)
+			reset(broken.(*net.TCPConn))
 		}},
-		{name: "unexpected end", truncate: true, act: func(_ *testing.T, broken, _ *net.TCPConn) {
-			_ = broken.CloseWrite()
-		}},
-		{name: "closed while the other side sends", act: func(t *testing.T, broken, other *net.TCPConn) {
-			_ = broken.Close()
+		"closed while the other side sends": {func(t *testing.T, broken, other endingConn) {
+			require.NoError(t, broken.Close())
 			expectStream(t, other, nil)
 			_ = other.SetWriteDeadline(time.Now().Add(patience))
-			for {
-				if _, err := other.Write([]byte("data")); err != nil {
-					if errors.Is(err, os.ErrDeadlineExceeded) {
-						t.Error("the proxy still holds the connection of the other side")
-					}
-					return
-				}
-				time.Sleep(time.Millisecond)
+			var err error
+			for err == nil {
+				_, err = other.Write([]byte("data"))
 			}
+			require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the proxy still holds the connection of the other side")
 		}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for name, clientBroken := range map[string]bool{"client": true, "remote server": false} {
-				t.Run(name, func(t *testing.T) {
-					forEachRelaying(t, func(t *testing.T, r relaying) {
-						if tt.truncate && clientBroken {
-							r.client = func(c net.Conn) io.ReadWriteCloser { return truncate(c) }
-						}
-						if tt.truncate && !clientBroken {
-							r.server = func(c net.Conn) net.Conn { return truncate(c) }
-						}
-						s := r.start(t)
-						expectRelayed(t, s.client, s.server)
-						expectRelayed(t, s.server, s.client)
-
-						broken, other := s.ends(clientBroken)
-						tt.act(t, broken, other)
-						s.expectHeldClosed()
-					})
-				})
+	for name, tt := range tests {
+		for side, clientBroken := range sides {
+			for tunnelName, o := range tunnels(true) {
+				o.run(t, name+", "+side+", "+tunnelName, fails(clientBroken, tt.act))
 			}
-		})
+		}
+	}
+
+	// The proxy sees the end of the broken side as a failure.
+	for side, clientBroken := range sides {
+		for tunnelName, o := range tunnels(false) {
+			if clientBroken {
+				o.client = func(c net.Conn) io.ReadWriteCloser { return truncate(c) }
+			} else {
+				o.server = func(c net.Conn) net.Conn { return truncate(c) }
+			}
+			o.run(t, "unexpected end, "+side+", "+tunnelName, fails(clientBroken,
+				func(t *testing.T, broken, _ endingConn) { require.NoError(t, broken.CloseWrite()) }))
+		}
 	}
 }
 
@@ -339,41 +306,30 @@ func TestHalfClose_failureEndsSession(t *testing.T) {
 // the connection would hang until IdleTimeout.
 // Source: chosen by the agents.
 func TestHalfClose_closesConnectionThatCannotPassEndOn(t *testing.T) {
-	test := func(t *testing.T, r relaying, clientFirst bool) {
-		t.Parallel()
-		s := r.start(t)
-		first, second := s.ends(clientFirst)
-		data := pattern(1 << 20)
+	t.Parallel()
 
-		sent := make(chan error, 1)
-		go func() { sent <- sendAndEnd(first, data) }()
-		time.Sleep(shortLimit / 4)
-		expectStream(t, second, data)
-		if err := <-sent; err != nil {
-			t.Errorf("send: %v", err)
+	closes := func(clientFirst bool) func(t *testing.T, o tunnel) {
+		return func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			first, second := s.ends(clientFirst)
+			expectAfter(t, 0, func() {
+				passOn(t, first, second, pattern(1<<20))
+				s.expectFinished() // although the second side has not finished
+			})
 		}
-		s.expectNormalEnd() // although the second side has not finished
 	}
 
-	forEachRelaying(t, func(t *testing.T, r relaying) {
+	for name, o := range tunnels(false) {
 		for _, kind := range notEndingKinds {
-			t.Run("to remote server, "+kind.name, func(t *testing.T) {
-				r := r
-				r.server = kind.wrap
-				test(t, r, true)
-			})
-			t.Run("to client, "+kind.name, func(t *testing.T) {
-				r := r
-				r.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
-				test(t, r, false)
-			})
+			toServer, toClient := o, o
+			toServer.server = kind.wrap
+			toServer.run(t, name+", to remote server, "+kind.name, closes(true))
+			toClient.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
+			toClient.run(t, name+", to client, "+kind.name, closes(false))
 		}
-		t.Run("to client, not a net.Conn", func(t *testing.T) {
-			r := r
-			r.client = func(c net.Conn) io.ReadWriteCloser { return struct{ io.ReadWriteCloser }{c} }
-			test(t, r, false)
-		})
-	})
+		o.client = func(c net.Conn) io.ReadWriteCloser { return struct{ io.ReadWriteCloser }{c} }
+		o.run(t, name+", to client, not a net.Conn", closes(false))
+	}
 }
 
 // After one side has finished sending, IdleTimeout stays the only limit. Bytes that pass in the remaining direction
@@ -383,29 +339,25 @@ func TestHalfClose_closesConnectionThatCannotPassEndOn(t *testing.T) {
 // Source: follows. That there is no separate, shorter limit was chosen by the agents, because it would cut off
 // a server that computes its answer for a long time.
 func TestHalfClose_idleTimeoutApplies(t *testing.T) {
-	const limit = 400 * time.Millisecond
+	t.Parallel()
 
-	for name, command := range map[string]commandType{"CONNECT": connect, "BIND": bind} {
-		t.Run(name, func(t *testing.T) {
-			forEachFirst(t, func(t *testing.T, clientFirst bool) {
-				t.Parallel()
-				s := relaying{command: command, opts: Options{IdleTimeout: limit}}.start(t)
+	for name, command := range relayCommands {
+		for firstName, clientFirst := range firstSides {
+			tunnel{command: command}.run(t, name+", "+firstName, func(t *testing.T, o tunnel) {
+				s := o.open(t)
 				first, second := s.ends(clientFirst)
 				endFirst(t, first, second)
 
-				var last time.Time // not later than the last byte
-				for start := time.Now(); time.Since(start) < 3*limit; time.Sleep(limit / 8) {
-					last = time.Now()
+				for range 24 {
+					time.Sleep(DefaultIdleTimeout - time.Nanosecond)
 					expectRelayed(t, second, first)
 				}
-
-				s.expectOneError(os.ErrDeadlineExceeded)
-				if passed := time.Since(last); passed < limit {
-					t.Errorf("ended %v after the last byte, before the limit of %v", passed, limit)
-				}
-				s.expectHeldClosed()
+				expectAfter(t, DefaultIdleTimeout, func() {
+					s.expectOneError(os.ErrDeadlineExceeded)
+					s.expectReleased()
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -413,62 +365,56 @@ func TestHalfClose_idleTimeoutApplies(t *testing.T) {
 // Reason: the limit says how long a session may relay no byte.
 // Source: follows.
 func TestHalfClose_endDoesNotExtendIdleTimeout(t *testing.T) {
-	const limit = 1500 * time.Millisecond
+	t.Parallel()
+	const pause = DefaultIdleTimeout * 2 / 3 // between the last byte and the end of the direction
 
-	forEachFirst(t, func(t *testing.T, clientFirst bool) {
-		t.Parallel()
-		s := relaying{command: connect, opts: Options{IdleTimeout: limit}}.start(t)
-		first, second := s.ends(clientFirst)
-		expectRelayed(t, first, second)
-		last := time.Now() // not earlier than the last byte
-
-		time.Sleep(limit * 2 / 3)
-		endFirst(t, first, second)
-		s.expectOneError(os.ErrDeadlineExceeded)
-		// Counted from the end of the direction, it would be at least 5/3 of the limit.
-		if passed := time.Since(last); passed > limit*4/3 {
-			t.Errorf("ended %v after the last byte, the limit is %v", passed, limit)
-		}
-	})
+	for name, clientFirst := range firstSides {
+		tunnel{command: connect}.run(t, name, func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			first, second := s.ends(clientFirst)
+			expectRelayed(t, first, second)
+			time.Sleep(pause)
+			endFirst(t, first, second)
+			expectAfter(t, DefaultIdleTimeout-pause, func() { s.expectOneError(os.ErrDeadlineExceeded) })
+		})
+	}
 }
 
 // When the context of HandleContext ends after one side has finished sending, both connections are closed, onError
 // is called once with an error that matches ctx.Err(), and HandleContext returns.
 // Reason: the program must be able to stop a session in whatever phase it is.
 // Source: follows.
+//
+// Without an idle limit the connections are real ones, because then the kernel may relay them.
 func TestHalfClose_endOfContextStopsSession(t *testing.T) {
-	forEachFirst(t, func(t *testing.T, clientFirst bool) {
-		forEachRelaying(t, func(t *testing.T, r relaying) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			r.ctx = ctx
-			s := r.start(t)
-			first, second := s.ends(clientFirst)
-			endFirst(t, first, second)
-			expectRelayed(t, second, first)
-			cancel()
+	t.Parallel()
 
-			s.expectOneError(context.Canceled)
-			s.expectHeldClosed()
-			expectClosed(t, "side that has finished sending", first)
-		})
-	})
-}
+	for name, o := range tunnels(false) {
+		o.overTCP = o.idleTimeout < 0
+		for firstName, clientFirst := range firstSides {
+			o.run(t, name+", "+firstName, func(t *testing.T, o tunnel) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				o.ctx = ctx
+				s := o.open(t)
+				first, second := s.ends(clientFirst)
+				endFirst(t, first, second)
+				expectRelayed(t, second, first)
+				cancel()
 
-// startGSS brings a session with GSSAPI authentication to relaying after CONNECT.
-func (r relaying) startGSS(t *testing.T) *relayed {
-	t.Helper()
-	r.opts.GSSAPI = func() (GSSAPI, error) { return maskGSSAPI{}, nil }
-	s := r.open(t)
-	s.greetGSS()
-
-	ls := listenLocal(t)
-	s.sendGSSCommand(commandTo(connect, ls.Addr().(*net.TCPAddr)))
-	if reply := s.receiveGSS(gssEncapsulation, 10); reply[1] != uint8(succeeded) {
-		t.Fatalf("reply to the command: %v", reply)
+				stops := func() {
+					s.expectOneError(context.Canceled)
+					s.expectReleased()
+					expectClosed(t, "side that has finished sending", first)
+				}
+				if o.overTCP {
+					stops()
+					return
+				}
+				expectAfter(t, 0, stops)
+			})
+		}
 	}
-	s.server = accept(t, ls).(*net.TCPConn)
-	return s
 }
 
 // The promises about the end of one direction also hold for a client that has authenticated by GSSAPI: the other
@@ -477,52 +423,40 @@ func (r relaying) startGSS(t *testing.T) *relayed {
 // Reason: the GSSAPI wrapper is a detail of the library and must not take the ability away.
 // Source: chosen by the agents.
 func TestHalfClose_GSSAPI(t *testing.T) {
+	t.Parallel()
+
 	for name, limit := range map[string]time.Duration{"idle limit": 0, "no idle limit": -1} {
-		r := relaying{opts: Options{IdleTimeout: limit}}
+		o := tunnel{command: connect, gss: true, idleTimeout: limit}
 
-		t.Run(name+", client first", func(t *testing.T) {
-			s := r.startGSS(t)
-			if err := sendAndEnd(s.client.(*net.TCPConn), gssMessage(gssEncapsulation, mask([]byte("request")))); err != nil {
-				t.Fatalf("send the request: %v", err)
-			}
-			expectStream(t, s.server, []byte("request"))
-			time.Sleep(shortLimit)
-
-			answer, sent := pattern(1<<20), make(chan error, 1)
-			go func() { sent <- sendAndEnd(s.server, answer) }()
-			expectStream(t, &gssClient{Conn: s.client}, answer)
-			if err := <-sent; err != nil {
-				t.Errorf("send the answer: %v", err)
-			}
-			s.expectNormalEnd()
+		o.run(t, name+", client first", func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			client, server := s.ends(true)
+			passOn(t, client, server, []byte("request"))
+			time.Sleep(DefaultIdleTimeout / 2)
+			passOn(t, server, client, pattern(1<<20))
+			s.expectFinished()
 		})
 
-		for _, kind := range endingKinds {
-			t.Run(name+", remote server first, client "+kind.name, func(t *testing.T) {
-				r := r
-				r.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
-				s := r.startGSS(t)
-				endFirst(t, s.server, s.client.(*net.TCPConn))
-				time.Sleep(shortLimit)
-
-				for _, part := range []string{"up", "load"} {
-					s.send(gssMessage(gssEncapsulation, mask([]byte(part)))...)
-				}
-				if err := s.client.(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatalf("close write: %v", err)
-				}
-				expectStream(t, s.server, []byte("upload"))
-				s.expectNormalEnd()
-			})
-		}
+		o.run(t, name+", remote server first, client can pass the end on", func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			client, server := s.ends(true)
+			endFirst(t, server, client)
+			time.Sleep(DefaultIdleTimeout / 2)
+			expectRelayed(t, client, server) // a message of its own
+			passOn(t, client, server, []byte("upload"))
+			s.expectFinished()
+		})
 
 		for _, kind := range notEndingKinds {
-			t.Run(name+", remote server first, client "+kind.name, func(t *testing.T) {
-				r := r
-				r.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
-				s := r.startGSS(t)
-				endFirst(t, s.server, s.client.(*net.TCPConn))
-				s.expectNormalEnd() // although the client has not finished
+			o := o
+			o.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
+			o.run(t, name+", remote server first, client "+kind.name, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				client, server := s.ends(true)
+				expectAfter(t, 0, func() {
+					endFirst(t, server, client)
+					s.expectFinished() // although the client has not finished
+				})
 			})
 		}
 	}

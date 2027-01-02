@@ -7,6 +7,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // silentTarget returns an address that does not answer a connection attempt: the queue of its listener is full,
@@ -16,22 +18,20 @@ func silentTarget(t *testing.T) *net.TCPAddr {
 	ls := listenLocal(t)
 
 	raw, err := ls.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		t.Fatalf("raw listener: %v", err)
-	}
+	require.NoError(t, err, "raw listener")
 	var listenErr error
-	if err := raw.Control(func(fd uintptr) { listenErr = syscall.Listen(int(fd), 0) }); err != nil || listenErr != nil {
-		t.Fatalf("shorten the queue: %v, %v", err, listenErr)
-	}
+	require.NoError(t, raw.Control(func(fd uintptr) { listenErr = syscall.Listen(int(fd), 0) }), "raw listener")
+	require.NoError(t, listenErr, "shorten the queue")
 
 	for range 10 {
+		// Nothing but an attempt without an answer shows that the queue is full.
 		conn, err := net.DialTimeout("tcp", ls.Addr().String(), 100*time.Millisecond)
 		if err != nil {
 			return ls.Addr().(*net.TCPAddr)
 		}
 		t.Cleanup(func() { _ = conn.Close() })
 	}
-	t.Fatal("the queue of the listener does not fill up")
+	require.Fail(t, "the queue of the listener does not fill up")
 	return nil
 }
 
@@ -39,11 +39,18 @@ func silentTarget(t *testing.T) *net.TCPAddr {
 // and Handle returns. Here the remote server does not answer.
 // Reason: the limit of the operating system is minutes long.
 // Source: follows from issue #6, the status was chosen by the agents.
+//
+// Only the real network has a server that does not answer, so the limit is a real one and short. The handler comes
+// from New, because New chooses the default connect.
 func TestConnectTimeout_limitsSilentServer(t *testing.T) {
+	t.Parallel()
+
 	forEachClientKind(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
 		target := silentTarget(t)
-		socks5 := newSOCKS5(t, Options{ConnectTimeout: shortLimit})
-		s := startSession(t, socks5.Handle, wrap)
+		svc, err := New(Options{AllowNoAuth: true, ConnectTimeout: shortLimit})
+		require.NoError(t, err)
+
+		s := startSession(t, svc.Handle, wrap)
 		s.greet()
 		s.send(commandTo(connect, target)...)
 

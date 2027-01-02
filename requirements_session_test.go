@@ -1,15 +1,24 @@
 package proxyme
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"sync/atomic"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
+
+// Each session of these tests runs in a bubble of testing/synctest over connections in memory. So "at once" is measured
+// exactly, and time.Sleep only passes time on the fake clock. All tests are meant to be run with -race.
 
 // When the context of HandleContext ends, in whatever phase the session is, the client connection, the remote
 // connection and the BIND listener are closed without a further reply, and HandleContext returns. This also holds
@@ -21,141 +30,147 @@ import (
 // Reason: the program can tell its own stop from a failure.
 // Source: chosen by the agents in issue #6.
 func TestHandleContext_endOfContextStopsSession(t *testing.T) {
-	tests := []struct {
-		name       string
-		unbuffered bool
+	t.Parallel()
+
+	type args struct {
+		command commandType // the command that the client sends, 0 if it does not come so far
+	}
+	nobody := func(reach func(s *session)) func(*session, *remoteSide) endingConn {
+		return func(s *session, _ *remoteSide) endingConn {
+			reach(s)
+			return nil
+		}
+	}
+	relaying := func(s *session, remote *remoteSide) endingConn {
+		s.greet()
+		server := remote.relay(s)
+		expectRelayed(s.t, s.client, server)
+		expectRelayed(s.t, server, s.client)
+		return server
+	}
+
+	tests := map[string]struct {
+		args args
 		// reach brings the session to the phase and returns the remote end, if there is one.
-		reach          func(s *session) net.Conn
-		unreadByClient bool // the client has not read everything that came before the stop
-		usesListener   bool
+		reach func(s *session, remote *remoteSide) endingConn
 	}{
-		{name: "greeting", reach: func(*session) net.Conn { return nil }},
-		{name: "authentication", reach: func(s *session) net.Conn {
+		"greeting": {args{}, nobody(func(*session) {})},
+		"authentication": {args{}, nobody(func(s *session) {
 			s.send(protoVersion, 1, uint8(typeLogin))
 			s.receive(2)
-			return nil
-		}},
-		{name: "command", reach: func(s *session) net.Conn {
-			s.greet()
-			return nil
-		}},
-		{name: "BIND wait", usesListener: true, reach: func(s *session) net.Conn {
+		})},
+		"command": {args{}, nobody(func(s *session) { s.greet() })},
+		"BIND wait": {args{bind}, nobody(func(s *session) {
 			s.greet()
 			s.send(commandTo(bind, localPeer)...)
 			s.expectReply(succeeded)
-			return nil
-		}},
-		{name: "reply that the client does not take", unbuffered: true, usesListener: true,
-			reach: func(s *session) net.Conn {
-				s.greet()
-				s.send(commandTo(bind, localPeer)...)
-				s.receive(1)
-				return nil
-			}},
-		{name: "relaying after CONNECT", reach: func(s *session) net.Conn {
+		})},
+		"reply that the client does not take": {args{bind}, nobody(func(s *session) {
 			s.greet()
-			remote := s.relay(connect)
-			expectRelayed(s.t, s.client, remote)
-			expectRelayed(s.t, remote, s.client)
-			return remote
-		}},
-		{name: "relaying after BIND", usesListener: true, reach: func(s *session) net.Conn {
+			s.send(commandTo(bind, localPeer)...)
+			s.receive(1)
+		})},
+		"relaying after CONNECT": {args{connect}, relaying},
+		"relaying after BIND":    {args{bind}, relaying},
+		"relaying to a client that does not read": {args{connect}, func(s *session, remote *remoteSide) endingConn {
 			s.greet()
-			return s.relay(bind)
-		}},
-		{name: "relaying to a client that does not read", unreadByClient: true, reach: func(s *session) net.Conn {
-			s.greet()
-			remote := s.relay(connect)
-			// Write until nothing passes any more.
-			_ = remote.SetWriteDeadline(time.Now().Add(shortLimit))
-			_, _ = remote.Write(make([]byte, 64<<20))
-			return remote
+			server := remote.relay(s)
+			go func() { _, _ = server.Write(make([]byte, 1<<20)) }()
+			return server
 		}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			forEachClientKind(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
-				ctx, cancel := context.WithCancel(context.Background())
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			forEachMemoryClient(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				listen, ls := listenOnce(t)
-				socks5 := newSOCKS5(t, Options{
-					Authenticate: func([]byte, []byte) error { return nil },
-					Listen:       listen,
-				})
-				start := startSession
-				if tt.unbuffered {
-					start = startUnbufferedSession
+				remote := newRemoteSide(t, tt.args.command)
+				svc := &SOCKS5{
+					auth: map[authMethod]authHandler{
+						typeNoAuth: &noAuth{},
+						typeLogin:  &usernameAuth{authenticator: func([]byte, []byte) error { return nil }},
+					},
+					connect:          remote.operations.Connect,
+					listen:           remote.operations.Listen,
+					resolve:          remote.operations.Resolve,
+					handshakeTimeout: DefaultHandshakeTimeout,
+					connectTimeout:   DefaultConnectTimeout,
+					bindTimeout:      DefaultBindTimeout,
+					idleTimeout:      DefaultIdleTimeout,
 				}
-				s := start(t, with(ctx, socks5), wrap)
-				remote := tt.reach(s)
+
+				s := startMemorySession(t, with(ctx, svc), wrap)
+				server := tt.reach(s, remote)
+				time.Sleep(time.Second)
 				cancel()
 
-				s.expectOneError(context.Canceled)
-				if !tt.unreadByClient {
-					s.expectClosed()
-				}
-				if remote != nil {
-					expectClosed(t, "remote server", remote)
-				}
-				if tt.usesListener {
-					expectListenerClosed(t, ls)
-				}
+				expectAfter(t, 0, func() {
+					s.expectOneError(context.Canceled)
+					expectDisconnected(t, "client", s.client.(*memoryConn))
+					if server != nil {
+						expectDisconnected(t, "remote server", server.(*memoryConn))
+					}
+					if remote.listener != nil {
+						require.True(t, isClosed(remote.listener.closed), "the BIND listener is still open")
+					}
+				})
 			})
 		})
 	}
 }
 
 // The same promise while the default connect is running. Here the name resolution does not end.
+//
+// The handler comes from New, because New chooses the default connect.
 func TestHandleContext_endOfContextStopsDefaultConnect(t *testing.T) {
-	started := hangResolver(t)
+	t.Parallel()
 
-	for _, kind := range clientKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			s := startSession(t, with(ctx, newSOCKS5(t, Options{})), kind.wrap)
-			s.greet()
-			s.send(connectToDomain(hangingName)...)
-			<-started
-			cancel()
+	forEachMemoryClient(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
+		endLookups(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		svc, err := New(Options{AllowNoAuth: true})
+		require.NoError(t, err)
 
+		s := startMemorySession(t, with(ctx, svc), wrap)
+		s.greet()
+		s.send(connectToDomain(ownName(t, hangingName))...)
+		synctest.Wait()
+		require.False(t, isClosed(s.done), "the name resolution has ended, although the name server does not answer")
+		cancel()
+
+		expectAfter(t, 0, func() {
 			s.expectOneError(context.Canceled)
-			s.expectClosed()
+			expectDisconnected(t, "client", s.client.(*memoryConn))
 		})
-	}
+	})
 }
 
 // The same promise if the context ends by its deadline and not by a cancellation.
 func TestHandleContext_deadlineOfContextStopsSession(t *testing.T) {
-	forEachClientKind(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
-		ctx, cancel := context.WithTimeout(context.Background(), shortLimit)
+	t.Parallel()
+	const limit = 10 * time.Second // shorter than HandshakeTimeout
+
+	forEachMemoryClient(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
-		s := startSession(t, with(ctx, newSOCKS5(t, Options{})), wrap)
+		operations := NewMockOperations(gomock.NewController(t))
+		svc := &SOCKS5{
+			auth:             map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+			connect:          operations.Connect,
+			listen:           operations.Listen,
+			resolve:          operations.Resolve,
+			handshakeTimeout: DefaultHandshakeTimeout,
+		}
 
-		s.expectOneError(context.DeadlineExceeded)
-		s.expectClosed()
+		s := startMemorySession(t, with(ctx, svc), wrap)
+		expectAfter(t, limit, func() {
+			s.expectOneError(context.DeadlineExceeded)
+			expectDisconnected(t, "client", s.client.(*memoryConn))
+		})
 	})
-}
-
-// closeCounter is a connection that counts the calls that it gets.
-type closeCounter struct {
-	io.ReadWriteCloser
-	reads, writes, closes atomic.Int32
-}
-
-func (c *closeCounter) Read(p []byte) (int, error) {
-	c.reads.Add(1)
-	return c.ReadWriteCloser.Read(p)
-}
-
-func (c *closeCounter) Write(p []byte) (int, error) {
-	c.writes.Add(1)
-	return c.ReadWriteCloser.Write(p)
-}
-
-func (c *closeCounter) Close() error {
-	c.closes.Add(1)
-	return c.ReadWriteCloser.Close()
 }
 
 // If the context has already ended when HandleContext is called, the client connection is closed without reading
@@ -163,19 +178,28 @@ func (c *closeCounter) Close() error {
 // Reason: the end of the context has the same effect from the first moment.
 // Source: chosen by the agents in issue #6.
 func TestHandleContext_endedContextReadsNothing(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	t.Parallel()
 
-	var conn *closeCounter
-	s := startSession(t, with(ctx, newSOCKS5(t, Options{})), func(c net.Conn) io.ReadWriteCloser {
-		conn = &closeCounter{ReadWriteCloser: c}
-		return conn
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ctrl := gomock.NewController(t)
+		operations := NewMockOperations(ctrl)
+		conn := NewMockConn(ctrl)
+		conn.EXPECT().Close().MinTimes(1).Return(nil) // neither Read nor Write
+		svc := &SOCKS5{
+			auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+			connect: operations.Connect,
+			listen:  operations.Listen,
+			resolve: operations.Resolve,
+		}
+
+		var errs []error
+		svc.HandleContext(ctx, conn, func(err error) { errs = append(errs, err) })
+		synctest.Wait() // nothing has been left behind that reads later
+		require.Len(t, errs, 1, "calls of onError")
+		require.ErrorIs(t, errs[0], context.Canceled)
 	})
-	s.expectOneError(context.Canceled)
-	s.expectClosed()
-	if reads, writes := conn.reads.Load(), conn.writes.Load(); reads != 0 || writes != 0 {
-		t.Errorf("%d reads and %d writes, want none", reads, writes)
-	}
 }
 
 // If the context ends while Options.Connect is running, HandleContext returns without waiting for it.
@@ -183,45 +207,60 @@ func TestHandleContext_endedContextReadsNothing(t *testing.T) {
 // Reason: Connect does not get a context, so it cannot be interrupted, but it must neither block the stop nor leak.
 // Source: chosen by the agents in issue #6.
 func TestHandleContext_doesNotWaitForCustomConnect(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error // of the late Connect
+	t.Parallel()
+
+	tests := map[string]struct {
+		err   error // of the late Connect
+		check func(t *testing.T, server *memoryConn)
 	}{
-		{"late connection", nil},
-		{"late error", errors.New("refused by the test")},
+		"late connection": {nil, func(t *testing.T, server *memoryConn) {
+			expectDisconnected(t, "remote server", server)
+		}},
+		"late error": {errors.New("refused by the test"), func(*testing.T, *memoryConn) {}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			forEachClientKind(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
-				target := listenLocal(t)
-				running, release := make(chan struct{}), make(chan struct{})
-				returned := make(chan struct{})
-				socks5 := newSOCKS5(t, Options{Connect: func(int, []byte, int) (net.Conn, error) {
-					defer close(returned)
-					close(running)
-					<-release
-					if tt.err != nil {
-						return nil, tt.err
-					}
-					return net.Dial("tcp", target.Addr().String())
-				}})
 
-				ctx, cancel := context.WithCancel(context.Background())
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			forEachMemoryClient(t, func(t *testing.T, wrap func(net.Conn) io.ReadWriteCloser) {
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				s := startSession(t, with(ctx, socks5), wrap)
-				s.greet()
-				s.send(commandTo(connect, target.Addr().(*net.TCPAddr))...)
-				<-running
-				cancel()
+				released := make(chan struct{})
+				release := sync.OnceFunc(func() { close(released) })
+				t.Cleanup(release) // also if a check fails: no goroutine may stay behind in the bubble
 
-				s.expectOneError(context.Canceled)
-				s.expectClosed()
-
-				close(release)
-				<-returned
-				if tt.err == nil {
-					expectClosed(t, "remote server", accept(t, target))
+				server, proxy := newMemoryConn(t, localPeer, tcpAddr("192.0.2.1", 1081))
+				operations := NewMockOperations(gomock.NewController(t))
+				operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(func(context.Context, int, []byte, int) (net.Conn, error) {
+						<-released
+						if tt.err != nil {
+							return nil, tt.err
+						}
+						return proxy, nil
+					})
+				svc := &SOCKS5{
+					auth:             map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect:          operations.Connect,
+					listen:           operations.Listen,
+					resolve:          operations.Resolve,
+					handshakeTimeout: DefaultHandshakeTimeout,
 				}
+
+				s := startMemorySession(t, with(ctx, svc), wrap)
+				s.greet()
+				s.send(commandTo(connect, localPeer)...)
+				synctest.Wait() // Connect is running
+				cancel()
+				expectAfter(t, 0, func() {
+					s.expectOneError(context.Canceled)
+					expectDisconnected(t, "client", s.client.(*memoryConn))
+				})
+
+				release()
+				synctest.Wait()
+				tt.check(t, server)
+				s.expectOneError(context.Canceled) // still the only one
 			})
 		})
 	}
@@ -231,30 +270,43 @@ func TestHandleContext_doesNotWaitForCustomConnect(t *testing.T) {
 // Reason: the session is over, the connection is in the hands of the caller.
 // Source: chosen by the agents in issue #6.
 func TestHandleContext_endOfContextAfterReturnHasNoEffect(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
 
-	// UDP ASSOCIATE is not supported, so the session ends right after the reply.
-	var conn *closeCounter
-	s := startSession(t, with(ctx, newSOCKS5(t, Options{})), func(c net.Conn) io.ReadWriteCloser {
-		conn = &closeCounter{ReadWriteCloser: c}
-		return conn
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		operations := NewMockOperations(ctrl)
+		returned := false
+
+		// UDP ASSOCIATE is not supported, so the session ends right after the reply.
+		var replies bytes.Buffer
+		conn := NewMockConn(ctrl)
+		expectData(conn, append([]byte{protoVersion, 1, uint8(typeNoAuth)}, commandTo(udpAssoc, localPeer)...))
+		conn.EXPECT().Write(gomock.Any()).MinTimes(1).DoAndReturn(replies.Write)
+		conn.EXPECT().Close().MaxTimes(1).DoAndReturn(func() error {
+			assert.False(t, returned, "the connection was closed after the return")
+			return nil
+		})
+		svc := &SOCKS5{
+			auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+			connect: operations.Connect,
+			listen:  operations.Listen,
+			resolve: operations.Resolve,
+		}
+
+		var errs []error
+		svc.HandleContext(ctx, conn, func(err error) { errs = append(errs, err) })
+		returned = true
+		require.Greater(t, replies.Len(), 3)
+		require.Equal(t, uint8(notSupported), replies.Bytes()[3], "status of the reply, after 2 bytes for the greeting")
+		before := len(errs)
+
+		cancel()
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		require.Len(t, errs, before, "onError was called after the return")
 	})
-	s.greet()
-	s.send(commandTo(udpAssoc, localPeer)...)
-	s.expectReply(notSupported)
-	before := s.expectReturn()
-	closes := conn.closes.Load()
-
-	cancel()
-	time.Sleep(shortLimit / 4)
-
-	if got := conn.closes.Load(); got != closes {
-		t.Errorf("the connection was closed after the return")
-	}
-	if after := s.expectReturn(); len(after) != len(before) {
-		t.Errorf("onError was called after the return: %q", after[len(before):])
-	}
 }
 
 // Handle works as HandleContext with a context that never ends. Its signature and the fields that Options had before
@@ -262,6 +314,8 @@ func TestHandleContext_endOfContextAfterReturnHasNoEffect(t *testing.T) {
 // Reason: the public API stays compatible.
 // Source: follows from issue #6.
 func TestHandle_isHandleContextWithoutEnd(t *testing.T) {
+	t.Parallel()
+
 	var (
 		_ func(SOCKS5, io.ReadWriteCloser, func(error)) = SOCKS5.Handle
 
@@ -274,20 +328,33 @@ func TestHandle_isHandleContextWithoutEnd(t *testing.T) {
 		}
 	)
 
-	socks5 := newSOCKS5(t, Options{IdleTimeout: shortLimit})
-	for name, serve := range map[string]serveFunc{
-		"Handle":        socks5.Handle,
-		"HandleContext": with(context.Background(), socks5),
-	} {
+	tests := map[string]struct {
+		serve func(svc *SOCKS5) serveFunc
+	}{
+		"Handle":        {func(svc *SOCKS5) serveFunc { return svc.Handle }},
+		"HandleContext": {func(svc *SOCKS5) serveFunc { return with(context.Background(), svc) }},
+	}
+
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			s := startSession(t, serve, clientKinds[0].wrap)
-			s.greet()
-			remote := s.relay(connect)
-			expectRelayed(t, s.client, remote)
-			expectRelayed(t, remote, s.client)
-			if errs := s.expectReturn(); len(errs) != 1 {
-				t.Errorf("onError got %q, want one error for the expired IdleTimeout", errs)
-			}
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				remote := newRemoteSide(t, connect)
+				svc := &SOCKS5{
+					auth:        map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect:     remote.operations.Connect,
+					listen:      remote.operations.Listen,
+					resolve:     remote.operations.Resolve,
+					idleTimeout: DefaultIdleTimeout,
+				}
+
+				s := startMemorySession(t, tt.serve(svc), clientKinds[0].wrap)
+				s.greet()
+				server := remote.relay(s)
+				expectRelayed(t, s.client, server)
+				expectRelayed(t, server, s.client)
+				expectAfter(t, DefaultIdleTimeout, func() { s.expectOneError(os.ErrDeadlineExceeded) })
+			})
 		})
 	}
 }
@@ -301,87 +368,102 @@ func TestHandle_isHandleContextWithoutEnd(t *testing.T) {
 //
 // What the client of BIND is told if the address of the peer cannot be reported is not a promise of this test.
 func TestRemoteConnection_closedWhenSessionFailsBeforeRelaying(t *testing.T) {
-	tcp, notTCP := net.Addr(localPeer), net.Addr(&net.UnixAddr{Name: "@remote", Net: "unix"})
+	t.Parallel()
 
-	// Each setup prepares the command and returns the remote end of the connection that the command will use.
-	commands := []struct {
-		name    string
+	type args struct {
 		request []byte
-		replies int // successful ones before the reply that fails
-		setup   func(t *testing.T, opts *Options, addr net.Addr) net.Conn
-	}{
-		{"CONNECT", commandTo(connect, localPeer), 0, func(t *testing.T, opts *Options, addr net.Addr) net.Conn {
-			remote, proxy := net.Pipe()
-			t.Cleanup(func() { _ = remote.Close() })
-			opts.Connect = func(int, []byte, int) (net.Conn, error) { return reportedConn{proxy, addr}, nil }
-			return remote
-		}},
-		{"BIND", bindToIP(net.IPv4zero.To4()), 1, func(t *testing.T, opts *Options, addr net.Addr) net.Conn {
-			ls := newPeerListener()
-			opts.Listen = ls.listen
-			return ls.connect(t, addr)
-		}},
+		replies int      // successful ones before the reply that fails
+		addr    net.Addr // of the remote side
+	}
+	type mockSet struct {
+		operations *MockOperations
+		remote     *memoryConn // the remote end of the connection that the command will use
+	}
+	type test struct {
+		args       args
+		setupMocks func(t *testing.T, args args) mockSet
+		act        func(s *session, stop func()) // makes the session fail after the replies that succeed
+		after      time.Duration                 // when the session ends then
+		check      func(t *testing.T, gotErr error)
 	}
 
-	failures := []struct {
-		name string
-		only string // the only command that fails this way, empty means both
-		addr net.Addr
-		opts Options
-		act  func(s *session, stop func()) // makes the session fail after the replies that succeed
-		want error                         // what onError gets, nil means any error
-	}{
-		{name: "client has gone", addr: tcp, want: io.ErrClosedPipe, act: func(s *session, _ func()) {
+	connects := func(t *testing.T, args args) mockSet {
+		remote, proxy := newMemoryConn(t, args.addr, tcpAddr("192.0.2.1", 1081))
+		operations := NewMockOperations(gomock.NewController(t))
+		operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(proxy, nil)
+		return mockSet{operations, remote}
+	}
+	listens := func(t *testing.T, args args) mockSet {
+		operations, listener := listening(t)
+		return mockSet{operations, listener.dial(t, args.addr)}
+	}
+	fails := func(want error) func(t *testing.T, gotErr error) {
+		return func(t *testing.T, gotErr error) { require.ErrorIs(t, gotErr, want) }
+	}
+
+	bindToAny := bindToIP(net.IPv4zero.To4())
+	tests := map[string]test{
+		"BIND, address is not a TCP address": {
+			args:       args{bindToAny, 1, &net.UnixAddr{Name: "@remote", Net: "unix"}},
+			setupMocks: listens,
+			act: func(s *session, _ func()) {
+				_ = s.client.SetReadDeadline(time.Time{})
+				go func() { _, _ = io.Copy(io.Discard, s.client) }() // takes a reply, if there is one
+			},
+			check: func(t *testing.T, gotErr error) { require.Error(t, gotErr) },
+		},
+	}
+	for name, command := range map[string]test{
+		"CONNECT": {args: args{commandTo(connect, localPeer), 0, localPeer}, setupMocks: connects},
+		"BIND":    {args: args{bindToAny, 1, localPeer}, setupMocks: listens},
+	} {
+		tests[name+", client has gone"] = test{command.args, command.setupMocks, func(s *session, _ func()) {
 			s.receive(1) // the reply is on its way
 			_ = s.client.Close()
-		}},
-		{name: "client does not take the reply", addr: tcp, want: os.ErrDeadlineExceeded,
-			opts: Options{HandshakeTimeout: shortLimit}, act: func(s *session, _ func()) {
-				s.receive(1)
-			}},
-		{name: "context ends during the reply", addr: tcp, want: context.Canceled, act: func(s *session, stop func()) {
+		}, 0, fails(io.ErrClosedPipe)}
+		tests[name+", client does not take the reply"] = test{command.args, command.setupMocks, func(s *session, _ func()) {
+			s.receive(1)
+		}, DefaultHandshakeTimeout, fails(os.ErrDeadlineExceeded)}
+		tests[name+", context ends during the reply"] = test{command.args, command.setupMocks, func(s *session, stop func()) {
 			s.receive(1)
 			stop()
-		}},
-		{name: "address is not a TCP address", only: "BIND", addr: notTCP, act: func(s *session, _ func()) {
-			go func() { _, _ = io.Copy(io.Discard, s.client) }() // takes a reply, if there is one
-		}},
+		}, 0, fails(context.Canceled)}
 	}
 
-	for _, command := range commands {
-		for _, failure := range failures {
-			if failure.only != "" && failure.only != command.name {
-				continue
-			}
-			t.Run(command.name+", "+failure.name, func(t *testing.T) {
-				t.Parallel()
-				ctx, stop := context.WithCancel(context.Background())
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
 				defer stop()
+				ms := tt.setupMocks(t, tt.args)
+				svc := &SOCKS5{
+					auth:             map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect:          ms.operations.Connect,
+					listen:           ms.operations.Listen,
+					resolve:          ms.operations.Resolve,
+					handshakeTimeout: DefaultHandshakeTimeout,
+				}
 
-				opts := failure.opts
-				remote := command.setup(t, &opts, failure.addr)
-				handle := with(ctx, newSOCKS5(t, opts))
 				closedAtReturn := false
-				s := startUnbufferedSession(t, func(conn io.ReadWriteCloser, onError func(error)) {
-					handle(conn, onError)
-					closedAtReturn = remote.SetDeadline(time.Time{}) != nil // fails if either end is closed
+				s := startMemorySession(t, func(conn io.ReadWriteCloser, onError func(error)) {
+					svc.HandleContext(ctx, conn, onError)
+					closedAtReturn = ms.remote.other.isClosed()
 				}, clientKinds[0].wrap)
-
 				s.greet()
-				s.send(command.request...)
-				for range command.replies {
+				s.send(tt.args.request...)
+				for range tt.args.replies {
 					s.expectReply(succeeded)
 				}
-				failure.act(s, stop)
+				tt.act(s, stop)
 
-				errs := s.expectReturn()
-				if len(errs) != 1 || failure.want != nil && !errors.Is(errs[0], failure.want) {
-					t.Errorf("onError got %q, want one error that matches %v", errs, failure.want)
-				}
-				if !closedAtReturn {
-					t.Error("the connection to the remote side was still open when Handle returned")
-				}
+				expectAfter(t, tt.after, func() {
+					errs := s.expectReturn()
+					require.Len(t, errs, 1, "calls of onError")
+					tt.check(t, errs[0])
+				})
+				require.True(t, closedAtReturn, "the connection to the remote side was still open when Handle returned")
 			})
-		}
+		})
 	}
 }
