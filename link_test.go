@@ -80,11 +80,11 @@ func TestRelay_passesDataAndEndOn(t *testing.T) {
 
 func TestGSSConn_CloseWriteEndsConnectionBeneath(t *testing.T) {
 	s := &sink{}
-	if err := closeWrite(gssConn{raw: closableSink{sink: s}}); err != nil || s.ends != 1 {
+	if err := closeWrite(&gssConn{raw: closableSink{sink: s}}); err != nil || s.ends != 1 {
 		t.Errorf("error %v and %d ends, want none and 1", err, s.ends)
 	}
 
-	hidden := gssConn{raw: struct{ io.ReadWriteCloser }{closableSink{sink: s}}}
+	hidden := &gssConn{raw: struct{ io.ReadWriteCloser }{closableSink{sink: s}}}
 	if err := closeWrite(hidden); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("error %v, want %v", err, errors.ErrUnsupported)
 	}

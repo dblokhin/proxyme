@@ -7,8 +7,7 @@ import (
 	"io"
 )
 
-// maxAhead is how much is read ahead at most. It is larger than the payload of any GSSAPI message, so the one Read
-// takes a whole message.
+// maxAhead is how much is read ahead at most.
 const maxAhead = 1 << 16
 
 var errLeft = errors.New("client has left")
@@ -32,7 +31,7 @@ func readAhead(src io.Reader, onLeft func()) *aheadReader {
 			n    int
 			err  error
 		)
-		for n == 0 && err == nil { // an empty GSSAPI message is neither data nor the end
+		for n == 0 && err == nil { // a Read without data is neither data nor the end
 			n, err = src.Read(data)
 		}
 
