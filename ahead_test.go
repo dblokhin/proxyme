@@ -108,20 +108,21 @@ func TestReadAhead_leftDoesNotWait(t *testing.T) {
 	})
 }
 
-// Without a limit io.Copy must get the connection itself after the data that has been read ahead.
+// Without a limit io.Copy must get the connections themselves after the data that has been read ahead.
 func TestReadAhead_keepsZeroCopy(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		src, dst := NewMockDirectSource(ctrl), NewMockTCPConn(ctrl)
+		src, dst := NewMockDirectSource(ctrl), NewMockDirectDestination(ctrl)
 		gomock.InOrder(
 			src.EXPECT().Read(gomock.Any()).
 				DoAndReturn(func(p []byte) (int, error) { return copy(p, "ahead"), nil }),
 			dst.EXPECT().Write([]byte("ahead")).Return(len("ahead"), nil),
 			src.EXPECT().WriteTo(dst).Return(int64(len(", rest")), nil),
-			dst.EXPECT().CloseWrite().Return(nil),
 		)
 
-		require.NoError(t, relay(dst, readAhead(src, func() {}), nil))
+		readErr, writeErr := relay(dst, readAhead(src, func() {}), nil)
+		require.NoError(t, readErr)
+		require.NoError(t, writeErr)
 	})
 }

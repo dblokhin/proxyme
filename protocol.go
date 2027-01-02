@@ -546,19 +546,36 @@ func buildDialAddress(addressType int, addr []byte, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// link relays data between the client and the remote server. Each direction runs until its own end, the session
-// until both have ended or relaying fails in one of them. The caller closes both connections.
+// afterFailure is how long a session may go on after the connection to the remote server has failed.
+const afterFailure = 30 * time.Second
+
+// link relays data between the client and the remote server until the data has ended in both directions.
+// A side whose connection has failed has nothing more to send, and what is sent to it is dropped. Without the client
+// this ends the session at once. Without the server the client still gets the rest of the answer, and the session has
+// a limit. The caller closes both connections.
 func link(state *state, remote io.ReadWriter) error {
 	idle := newLimit("idle", state.opts.idleTimeout)
 
 	_, err := await(state, idle, func() (struct{}, error) {
 		ended := make(chan error, 2)
-		go func() { ended <- relay(remote, state.stream, idle) }()
-		go func() { ended <- relay(state.conn, remote, idle) }()
+		failed := make(chan struct{}, 2) // each direction notices the failure of the server once at most
+		go func() { ended <- upload(remote, state.stream, idle, failed) }()
+		go func() { ended <- download(state.conn, remote, idle, failed) }()
 
-		for range 2 {
-			if err := <-ended; err != nil {
-				break
+		var expired <-chan time.Time
+		for running := 2; running > 0; {
+			select {
+			case err := <-ended:
+				if err != nil {
+					return struct{}{}, nil
+				}
+				running--
+			case <-failed:
+				if expired == nil {
+					expired = time.After(afterFailure)
+				}
+			case <-expired:
+				return struct{}{}, nil
 			}
 		}
 
@@ -571,20 +588,66 @@ func link(state *state, remote io.ReadWriter) error {
 	return nil
 }
 
-// relay passes one direction on from src to dst: the data and then its end. An error means that dst has not got
-// all of this, so only closing it can tell it that nothing more comes.
-func relay(dst io.Writer, src io.Reader, idle *limit) error {
-	to, from := dst, src
-
-	// Counting bytes costs the zero-copy path of io.Copy between TCP connections. Its progress could be seen only
-	// by interrupting it with read deadlines, which would replace the ones that the package user has set.
-	if idle != nil {
-		to, from = activeWriter{dst, idle}, activeReader{src, idle}
+// upload relays what the client sends, and then its end. It reads until this end also if the server takes nothing
+// any more: the system destroys what the client has not received yet if the connection is closed with unread data.
+// An error means that the session cannot go on.
+func upload(remote io.Writer, client io.Reader, idle *limit, failed chan<- struct{}) error {
+	readErr, writeErr := relay(remote, client, idle)
+	if readErr != nil {
+		return readErr
 	}
-
-	if _, err := io.Copy(to, from); err != nil {
+	if writeErr != nil {
+		failed <- struct{}{}
+		_, err := io.Copy(io.Discard, client)
 		return err
 	}
 
-	return closeWrite(dst)
+	err := closeWrite(remote)
+	if errors.Is(err, syscall.ENOTCONN) { // the connection is broken, but its last data may still be on the way
+		failed <- struct{}{}
+		return nil
+	}
+	return err
+}
+
+// download relays what the remote server sends, and then its end. To the client a failure of the server is an end too.
+// An error means that the session cannot go on.
+func download(client io.Writer, remote io.Reader, idle *limit, failed chan<- struct{}) error {
+	readErr, writeErr := relay(client, remote, idle)
+	if writeErr != nil {
+		return writeErr
+	}
+	if readErr != nil {
+		failed <- struct{}{}
+	}
+	return closeWrite(client)
+}
+
+// relay copies data from src to dst until src ends or one of them fails. It returns the error of the one that
+// has failed, nil for the end of src.
+func relay(dst io.Writer, src io.Reader, idle *limit) (readErr, writeErr error) {
+	// Counting bytes and noting errors costs the zero-copy path of io.Copy between TCP connections. Its progress could
+	// be seen only by interrupting it with read deadlines, which would replace the ones that the package user has set.
+	if idle == nil && copiesItself(dst) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			return nil, nil
+		}
+		// The error does not tell the side. A connection that has failed refuses even an empty Write.
+		if _, refused := dst.Write(nil); refused != nil {
+			return nil, err
+		}
+		return err, nil
+	}
+
+	to := &notingWriter{Writer: dst}
+	if idle != nil {
+		to.Writer, src = activeWriter{dst, idle}, activeReader{src, idle}
+	}
+
+	_, err := io.Copy(to, src)
+	if to.err != nil {
+		return nil, to.err
+	}
+	return err, nil
 }

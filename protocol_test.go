@@ -535,11 +535,12 @@ func Test_runConnect(t *testing.T) {
 				require.Nil(t, got)
 			},
 		},
-		"reply success, then the remote server fails": { // does not wait for the client
+		"reply success, then the remote server fails": { // the client gets the end, and its time is limited
 			setupMocks: func(t *testing.T) mockSet {
 				ms := connects(t, nil)
 				ms.client.EXPECT().Write(reply).Return(len(reply), nil)
 				ms.remote.EXPECT().Read(gomock.Any()).Return(0, errUnitRead)
+				ms.client.EXPECT().CloseWrite().Return(nil)
 				ms.client.EXPECT().Read(gomock.Any()).DoAndReturn(func([]byte) (int, error) {
 					<-t.Context().Done() // until the caller closes the connection
 					return 0, net.ErrClosed
