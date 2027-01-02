@@ -465,26 +465,42 @@ func servePeer(peer net.Conn) transition {
 	}
 }
 
-func defaultConnect(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-	// make connection string for net.Dial
-	address := buildDialAddress(addressType, addr, port)
+// dialFunc establishes a connection as net.Dialer.DialContext does.
+type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", address)
-	if err != nil {
-		if errors.Is(err, syscall.EHOSTUNREACH) {
-			return conn, fmt.Errorf("%w: %v", ErrHostUnreachable, err)
+// defaultConnect returns the function that connects by dial, which also resolves the names.
+func defaultConnect(dial dialFunc) func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
+	return func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
+		conn, err := dial(ctx, "tcp", buildDialAddress(addressType, addr, port))
+		if err != nil {
+			return nil, dialError(err)
 		}
-		if errors.Is(err, syscall.ECONNREFUSED) {
-			return conn, fmt.Errorf("%w: %v", ErrConnectionRefused, err)
-		}
-		if errors.Is(err, syscall.ENETUNREACH) {
-			return conn, fmt.Errorf("%w: %v", ErrNetworkUnreachable, err)
-		}
-		return conn, err
+		return conn, nil
+	}
+}
+
+// dialError adds the reason to an error of dial if SOCKS5 has a reply for it.
+func dialError(err error) error {
+	var (
+		reason    error
+		noAddress *net.DNSError  // the name could not be resolved
+		malformed *net.AddrError // the name cannot even be looked up
+	)
+
+	switch {
+	case errors.As(err, &noAddress), errors.As(err, &malformed), errors.Is(err, syscall.EHOSTUNREACH):
+		reason = ErrHostUnreachable
+	case errors.Is(err, syscall.ECONNREFUSED):
+		reason = ErrConnectionRefused
+	case errors.Is(err, syscall.ENETUNREACH):
+		reason = ErrNetworkUnreachable
+	case errors.Is(err, syscall.ETIMEDOUT): // the system has given up before ConnectTimeout
+		reason = ErrTTLExpired
+	default:
+		return err
 	}
 
-	return conn, nil
+	return fmt.Errorf("%w: %w", reason, err)
 }
 
 // defaultResolve resolves the name with the resolver of the system.
