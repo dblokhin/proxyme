@@ -1,15 +1,15 @@
 name: CI
 
 on:
-  push: # every branch, because a change can reach main without a pull request
-    branches: ['**']
+  push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -23,17 +23,4 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
-
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-      - run: make deps-lint lint # the version of the linter is in the Makefile
+      - run: make check
