@@ -1,6 +1,7 @@
 package proxyme
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -235,7 +236,7 @@ func TestSOCKS5_Handle(t *testing.T) {
 	type fields struct {
 		auth    map[authMethod]authHandler
 		listen  func() (net.Listener, error)
-		connect func(addressType int, addr []byte, port int) (net.Conn, error)
+		connect func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error)
 	}
 	type args struct {
 		conn    io.ReadWriteCloser

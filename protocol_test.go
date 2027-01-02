@@ -2,6 +2,7 @@ package proxyme
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -824,7 +825,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							// check that all params are passed well
 							if addressType != int(ipv4) {
 								return nil, fmt.Errorf("got invalid address type")
@@ -865,7 +866,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return nil, ErrHostUnreachable
 						},
 					},
@@ -896,7 +897,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return nil, ErrConnectionRefused
 						},
 					},
@@ -927,7 +928,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return nil, ErrNetworkUnreachable
 						},
 					},
@@ -958,7 +959,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return nil, ErrTTLExpired
 						},
 					},
@@ -989,7 +990,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return nil, io.EOF // any other error
 						},
 					},
@@ -1020,7 +1021,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return &net.UDPConn{}, nil
 						},
 					},
@@ -1048,7 +1049,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return validTCPConn, nil
 						},
 					},
@@ -1080,7 +1081,7 @@ func Test_runConnect(t *testing.T) {
 			args: args{
 				state: &state{
 					opts: SOCKS5{
-						connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 							return validTCPConn, nil
 						},
 					},
