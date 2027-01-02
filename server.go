@@ -141,6 +141,8 @@ type Options struct {
 	// Authenticate If provided, enables USERNAME/PASSWORD authentication. This function
 	// checks user credentials and returns an error if authentication fails, causing the
 	// client to receive a DENIED status. Compare the password in constant time, and copy the username to keep it.
+	// It is not called for an empty username or an empty password: RFC 1929 does not allow them, and the client is
+	// refused with the same status.
 	// OPTIONAL, default disabled.
 	Authenticate func(username, password []byte) error
 
@@ -197,7 +199,13 @@ type Options struct {
 
 	// Listen returns listener to accept incoming connections for protocol BIND operation:
 	// incoming traffic from outside to client sock.
-	// If not specified the SOCKS5 BIND operation will be rejected with notAllowed status.
+	// If not specified the SOCKS5 BIND operation will be rejected with notAllowed status, and onError of Handle gets
+	// an error that matches ErrNotAllowed.
+	//
+	// An error of Listen selects the reply as an error of Connect does: ErrNotAllowed, ErrNetworkUnreachable,
+	// ErrHostUnreachable, ErrConnectionRefused and ErrTTLExpired, also wrapped ones, have the statuses that Connect lists,
+	// every other error gives X'01' (general failure). Errors of the listener itself are not looked up there: if Accept
+	// fails, the second reply is always X'01'.
 	//
 	// BIND accepts only a peer whose IP address is the one that the client has named in its request (DST.ADDR),
 	// the port is not compared. Connections from other addresses are closed, and BIND goes on waiting.
@@ -239,6 +247,10 @@ type Options struct {
 	// complete command: greeting, authentication and command together. It also limits how long
 	// the client may take to accept each reply to the command. When it expires, the client
 	// connection is closed.
+	//
+	// A reply that refuses a command, which also the second reply of BIND can be, takes at most 10 seconds, including
+	// the wait for GSSAPI.Encode. RFC 1928 demands this, so a longer HandshakeTimeout does not extend it, and
+	// a negative one does not turn it off. A shorter HandshakeTimeout applies to this reply, too.
 	// OPTIONAL, default DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
 
@@ -357,7 +369,11 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 }
 
 // Handle initiates and processes the SOCKS5 protocol over the given connection and closes it: when Handle returns,
-// conn is closed, whatever has ended the session. A client that is refused gets the whole reply before.
+// conn is closed, whatever has ended the session. A client that is refused gets a reply first: if Write of conn
+// succeeds, the whole reply has been handed to conn before it is closed. This does not guarantee the delivery:
+// the proxy reads nothing more after a refusal, and a client that has sent data which the proxy has not read may lose
+// the reply.
+//
 // Handle calls Close of conn exactly once and does not report its error. The caller may close conn again after
 // the return, this disturbs nothing.
 //
@@ -386,7 +402,8 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //   - X'04' host unreachable: the domain name is empty.
 //   - X'01' general failure: CONNECT to port 0. BIND accepts port 0, because it does not compare the port.
 //
-// A command whose version is not 5 gets no reply, because its sender does not speak SOCKS5.
+// A command whose version is not 5 gets no reply, because its sender does not speak SOCKS5. Neither does a request
+// of username and password whose version is not 1.
 //
 // Each direction is relayed until its own end: when one side has finished sending, the other one gets
 // the end of the stream and can still send. The session ends when both sides have finished. Read and Write of conn
@@ -421,7 +438,11 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
-//	         It is called after the session has ended and its connections have been closed.
+//	         It is called after the session has ended and its connections have been closed, so a slow onError
+//	         delays neither a reply nor the closing, only the return of Handle.
+//	         Every refused client is reported, also one whose command is not supported or not offered.
+//	         A session has at most one error, or two if a command is refused or has failed and the client cannot
+//	         get the reply: first the reason, then the error of sending the reply.
 //	         The text of the error may contain the domain name that the client has sent, with any bytes in it,
 //	         also a line break that forges a line of the log. Whoever writes the log has to escape it,
 //	         for example by the verb %q.

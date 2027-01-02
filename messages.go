@@ -266,15 +266,6 @@ func (r *loginRequest) validate() error {
 	return nil
 }
 
-// loginReply servers respond on request username/password authentication
-type loginReply struct {
-	status loginStatus
-}
-
-func (l loginReply) WriteTo(w io.Writer) (int64, error) {
-	return writeMessage(w, []byte{subnVersion, byte(l.status)})
-}
-
 const (
 	maxTokenSize  = 1<<16 - 1
 	maxDomainSize = 1<<8 - 1

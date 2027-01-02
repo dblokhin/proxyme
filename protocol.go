@@ -25,6 +25,7 @@ var (
 	errRejectedMethods    = errors.New("rejected authenticate methods")
 	errUnsupportedCommand = errors.New("unsupported command")
 	errUnknownAddr        = errors.New("no tcp address with a valid ip")
+	errAccept             = errors.New("listen accept")
 	errEndNotPassed       = errors.New("end of the stream cannot be passed on")
 )
 
@@ -115,7 +116,7 @@ type state struct {
 	methods []authMethod       // proposed authenticate methods by client
 	method  authHandler        // chosen authenticate method (handler)
 	command commandRequest     // command of the client to SOCKS5 server
-	status  commandStatus      // server reply/result on command
+	status  commandStatus      // what the reply that refuses the command tells the client
 
 	// stream is what the client sends after its command, nil until the session starts to read it.
 	stream io.Reader
@@ -233,7 +234,7 @@ func getCommand(state *state) (transition, error) {
 		if msg.version != protoVersion {
 			return nil, err // the sender does not speak SOCKS5 and would not understand a reply
 		}
-		return reject(state, statusOf(err), err)
+		return reject(state, err)
 	}
 
 	switch msg.commandType {
@@ -241,25 +242,16 @@ func getCommand(state *state) (transition, error) {
 		return runConnect, nil
 	case bind:
 		return runBind, nil
-	case udpAssoc:
-		return runUDPAssoc, nil
-
-	default:
-		return reject(state, notSupported, fmt.Errorf("%w: %d", errUnsupportedCommand, msg.commandType))
+	default: // also udpAssoc
+		return reject(state, fmt.Errorf("%w: %d", errUnsupportedCommand, msg.commandType))
 	}
 }
 
 func runBind(state *state) (transition, error) {
 	if state.opts.listen == nil {
-		state.status = notAllowed
-		return failCommand, nil
+		return reject(state, fmt.Errorf("%w: bind without Options.Listen", ErrNotAllowed))
 	}
 	return defaultBind, nil
-}
-
-func runUDPAssoc(state *state) (transition, error) {
-	state.status = notSupported
-	return failCommand, nil
 }
 
 func runConnect(state *state) (transition, error) {
@@ -273,7 +265,7 @@ func runConnect(state *state) (transition, error) {
 		return state.opts.connect(ctx, addrType, addr, port)
 	})
 	if err != nil {
-		return reject(state, statusOf(err), err)
+		return reject(state, err)
 	}
 	defer conn.Close() // nolint
 
@@ -292,39 +284,43 @@ func runConnect(state *state) (transition, error) {
 	return nil, link(state, conn)
 }
 
-// statusOf returns the status that tells the client the reason err.
-func statusOf(err error) commandStatus {
+// statusOf returns the status that tells the client why its command is refused or has failed. Options documents
+// the errors by which the package user selects it.
+func statusOf(reason error) commandStatus {
 	switch {
-	case errors.Is(err, ErrNotAllowed):
-		return notAllowed
-	case errors.Is(err, ErrHostUnreachable):
-		return hostUnreachable
-	case errors.Is(err, ErrConnectionRefused):
-		return connectionRefused
-	case errors.Is(err, ErrNetworkUnreachable):
-		return networkUnreachable
-	case errors.Is(err, ErrTTLExpired):
+	case errors.Is(reason, errExpired):
 		return ttlExpired
-	case errors.Is(err, errInvalidAddrType):
+	case errors.Is(reason, errAccept): // the errors below are the contract of Connect and Listen, not of the listener
+		return sockFailure
+	case errors.Is(reason, ErrNotAllowed):
+		return notAllowed
+	case errors.Is(reason, ErrHostUnreachable):
+		return hostUnreachable
+	case errors.Is(reason, ErrConnectionRefused):
+		return connectionRefused
+	case errors.Is(reason, ErrNetworkUnreachable):
+		return networkUnreachable
+	case errors.Is(reason, ErrTTLExpired):
+		return ttlExpired
+	case errors.Is(reason, errUnsupportedCommand):
+		return notSupported
+	case errors.Is(reason, errInvalidAddrType):
 		return addressNotSupported
 	default:
 		return sockFailure
 	}
 }
 
-// reject ends the command that is refused or has failed with err. The client gets a reply with the given status,
-// or ttlExpired if a time limit has expired, or no reply if the session is stopped or the client has left.
-func reject(state *state, status commandStatus, err error) (transition, error) {
-	if errors.Is(err, errStopped) || errors.Is(err, errLeft) {
-		return nil, err
+// reject ends the command that is refused or has failed. The reason alone decides what follows: it is reported, and
+// the client gets the reply with its status, or no reply if the session is stopped or the client has left.
+func reject(state *state, reason error) (transition, error) {
+	if errors.Is(reason, errStopped) || errors.Is(reason, errLeft) {
+		return nil, reason
 	}
 
-	state.status = status
-	if errors.Is(err, errExpired) {
-		state.status = ttlExpired
-	}
+	state.status = statusOf(reason)
 
-	return failCommand, err
+	return failCommand, reason
 }
 
 // replyWithoutAddress is a reply whose address is unknown, 0.0.0.0:0 stands for it.
@@ -348,9 +344,18 @@ func successReply(addr net.Addr) (commandReply, error) {
 	}, nil
 }
 
+// refusalTimeout limits how long a reply may take that refuses a command. RFC 1928, 6: the connection is closed no more
+// than 10 seconds after the failure has been detected. It is a rule of the protocol, so no option turns it off.
+const refusalTimeout = 10 * time.Second
+
 // sendReply sends a reply to the command.
 func sendReply(state *state, reply commandReply) error {
-	_, err := await(state, newLimit("reply", state.opts.handshakeTimeout), func() (int64, error) {
+	timeout := state.opts.handshakeTimeout
+	if reply.rep != succeeded && (timeout <= 0 || timeout > refusalTimeout) {
+		timeout = refusalTimeout
+	}
+
+	_, err := await(state, newLimit("reply", timeout), func() (int64, error) {
 		return reply.WriteTo(state.conn)
 	})
 	if err != nil {
@@ -359,6 +364,8 @@ func sendReply(state *state, reply commandReply) error {
 	return nil
 }
 
+// failCommand sends the reply that refuses the command. Nothing follows, so the session ends and its connection is
+// closed at once: the proxy does not read on.
 func failCommand(state *state) (transition, error) {
 	reply := commandReply{
 		rep:         state.status,
@@ -371,16 +378,7 @@ func failCommand(state *state) (transition, error) {
 		reply = replyWithoutAddress(state.status)
 	}
 
-	if err := sendReply(state, reply); err != nil {
-		return nil, err
-	}
-
-	// When a reply (REP value other than X'00') indicates a failure, the
-	// SOCKS server MUST terminate the TCP connection shortly after sending
-	// the reply.  This must be no more than 10 seconds after detecting the
-	// condition that caused a failure.
-
-	return nil, nil
+	return nil, sendReply(state, reply)
 }
 
 // parseAddress returns the address in the form that a reply has. An address is known only if it is a TCP address
@@ -471,12 +469,12 @@ func (p peers) admit(conn net.Conn) (admitted bool) {
 func defaultBind(state *state) (transition, error) {
 	expected, err := expectedPeers(state)
 	if err != nil {
-		return reject(state, hostUnreachable, fmt.Errorf("bind peer: %w", err))
+		return reject(state, fmt.Errorf("bind peer: %w", err))
 	}
 
 	ls, err := await(state, nil, state.opts.listen)
 	if err != nil {
-		return reject(state, sockFailure, fmt.Errorf("listen: %w", err))
+		return reject(state, fmt.Errorf("listen: %w", err))
 	}
 	// A panic of the first call is repeated by every further one, so the deferred call passes it on from wherever it was.
 	closeListener := sync.OnceFunc(func() { _ = ls.Close() })
@@ -484,7 +482,7 @@ func defaultBind(state *state) (transition, error) {
 
 	reply, err := successReply(ls.Addr())
 	if err != nil {
-		return reject(state, sockFailure, fmt.Errorf("local bnd address: %w", err))
+		return reject(state, fmt.Errorf("local bnd address: %w", err))
 	}
 
 	// send first reply
@@ -505,7 +503,7 @@ func defaultBind(state *state) (transition, error) {
 		return conn, nil
 	})
 	if err != nil {
-		return reject(state, sockFailure, fmt.Errorf("listen accept: %w", err))
+		return reject(state, fmt.Errorf("%w: %w", errAccept, err))
 	}
 
 	defer peer.Close() // nolint
@@ -518,7 +516,7 @@ func defaultBind(state *state) (transition, error) {
 func servePeer(state *state, peer net.Conn) (transition, error) {
 	reply, err := successReply(peer.RemoteAddr())
 	if err != nil {
-		return reject(state, sockFailure, fmt.Errorf("remote bnd address: %w", err))
+		return reject(state, fmt.Errorf("remote bnd address: %w", err))
 	}
 
 	// send second reply (on connect)
