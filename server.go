@@ -1,9 +1,20 @@
 package proxyme
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"io"
 	"net"
+	"time"
+)
+
+// Time limits that apply when the corresponding field of Options is zero.
+const (
+	DefaultHandshakeTimeout = 30 * time.Second
+	DefaultConnectTimeout   = 30 * time.Second
+	DefaultBindTimeout      = 2 * time.Minute
+	DefaultIdleTimeout      = time.Hour
 )
 
 // GSSAPI provides contract to implement GSSAPI boilerplate.
@@ -66,6 +77,11 @@ type GSSAPI interface {
 	Decode(token []byte) (data []byte, err error)
 }
 
+// Options configures the SOCKS5 protocol handler.
+//
+// The fields of type time.Duration limit how long the phases of a session may last. Zero means
+// the default value, a negative value turns the limit off. An expired limit is reported to onError
+// of Handle by an error that matches os.ErrDeadlineExceeded.
 type Options struct {
 	// AllowNoAuth if set to true, enables the 'NO AUTHENTICATION REQUIRED' method,
 	// allowing clients to connect without authentication.
@@ -88,7 +104,9 @@ type Options struct {
 	// will be used that just use net.Dial to remote server.
 	//
 	// Specify Connect to set up limits/timeouts on connections, create custom dns resolvers,
-	// specific connections to remote server.
+	// specific connections to remote server. ConnectTimeout does not apply to this function.
+	// If the context of HandleContext ends while Connect is running, the session does not wait
+	// for it, and a connection that it returns later is closed.
 	//
 	// Connect SHOULD return one the following errors: ErrNotAllowed, ErrHostUnreachable, ErrNetworkUnreachable,
 	// ErrConnectionRefused, ErrTTLExpired. According to this errors Server responds corresponding reply status:
@@ -113,6 +131,31 @@ type Options struct {
 	// If not specified the SOCKS5 BIND operation will be rejected with notAllowed status.
 	// OPTIONAL.
 	Listen func() (net.Listener, error)
+
+	// HandshakeTimeout limits the time from the start of Handle until the client has sent its
+	// complete command: greeting, authentication and command together. It also limits how long
+	// the client may take to accept each reply to the command. When it expires, the client
+	// connection is closed.
+	// OPTIONAL, default DefaultHandshakeTimeout.
+	HandshakeTimeout time.Duration
+
+	// ConnectTimeout limits the default connect, name resolution included. When it expires,
+	// the client gets the reply X'06' (TTL expired). It does not apply if Connect is specified.
+	// OPTIONAL, default DefaultConnectTimeout.
+	ConnectTimeout time.Duration
+
+	// BindTimeout limits how long BIND waits for the incoming connection after the first reply.
+	// When it expires, the listener is closed and the client gets a second reply X'06' (TTL expired).
+	// OPTIONAL, default DefaultBindTimeout.
+	BindTimeout time.Duration
+
+	// IdleTimeout limits how long a session may relay no byte in either direction. Bytes in one
+	// direction are enough to keep the session. Data is relayed in portions of up to 32 KB, and a portion
+	// that the receiving side is slow to accept counts when all of it is accepted.
+	// When it expires, both connections are closed. If it is turned off, plain TCP connections are relayed
+	// without copying data through the memory of the process where the system supports it.
+	// OPTIONAL, default DefaultIdleTimeout.
+	IdleTimeout time.Duration
 }
 
 // New creates and returns a new object implemented the SOCKS5 protocol handler configured with the provided options.
@@ -154,15 +197,23 @@ func New(opts Options) (*SOCKS5, error) {
 
 	// set up CONNECT command callback
 	connectFn := defaultConnect
+	connectTimeout := cmp.Or(opts.ConnectTimeout, DefaultConnectTimeout)
 	if opts.Connect != nil {
-		// use custom fn
-		connectFn = opts.Connect
+		// use custom fn, it sets its own limits
+		connectTimeout = 0
+		connectFn = func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
+			return opts.Connect(addressType, addr, port)
+		}
 	}
 
 	return &SOCKS5{
-		auth:    auth,
-		listen:  opts.Listen,
-		connect: connectFn,
+		auth:             auth,
+		listen:           opts.Listen,
+		connect:          connectFn,
+		handshakeTimeout: cmp.Or(opts.HandshakeTimeout, DefaultHandshakeTimeout),
+		connectTimeout:   connectTimeout,
+		bindTimeout:      cmp.Or(opts.BindTimeout, DefaultBindTimeout),
+		idleTimeout:      cmp.Or(opts.IdleTimeout, DefaultIdleTimeout),
 	}, nil
 }
 
@@ -194,7 +245,7 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 }
 
 // Handle initiates and processes the SOCKS5 protocol over the given connection. User must close
-// the connection himself.
+// the connection himself. Handle closes it as well when it has relayed data or a time limit has expired.
 // This function manages all stages of the SOCKS5 protocol, including:
 //   - Initial handshake and authentication (if required).
 //   - Handling client commands, such as CONNECT, BIND, and UDP ASSOCIATE.
@@ -209,22 +260,39 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
+//
+// Handle is HandleContext with a context that never ends.
 func (s SOCKS5) Handle(conn io.ReadWriteCloser, onError func(error)) {
+	s.HandleContext(context.Background(), conn, onError)
+}
+
+// HandleContext does the same as Handle until ctx ends. When ctx ends, in whatever phase the session is,
+// the client connection, the remote connection and the BIND listener are closed without a further reply
+// to the client, onError is called once with an error that matches ctx.Err(), and HandleContext returns.
+// If ctx has already ended, nothing is read from the client. After HandleContext has returned,
+// the end of ctx does not affect conn.
+//
+// conn does not need to support deadlines, but its Close must unblock a running Read and Write,
+// as Close of net.Conn does.
+func (s SOCKS5) HandleContext(ctx context.Context, conn io.ReadWriteCloser, onError func(error)) {
 	state := state{
 		opts: s,
+		ctx:  ctx,
 		conn: conn,
 	}
 
-	fnState, err := initial(&state)
+	next, err := negotiate(&state)
 	for {
+		if next == nil && interrupted(err) {
+			_ = conn.Close()
+		}
 		if err != nil && onError != nil {
 			onError(err)
 		}
-
-		if fnState == nil {
-			break
+		if next == nil {
+			return
 		}
 
-		fnState, err = fnState(&state)
+		next, err = next(&state)
 	}
 }
