@@ -309,6 +309,18 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //   - Establishing connections with the target server and facilitating data exchange
 //     between the client and the remote server.
 //
+// A command that cannot be carried out is refused: the client gets exactly one reply with the first reason that
+// applies, and neither Options.Connect nor Options.Listen is called. The reasons in their order:
+//   - X'08' address type not supported: the address type is unknown. The reply names the address 0.0.0.0:0, in the
+//     other cases it repeats the address of the command.
+//   - X'01' general failure: the reserved byte is not 0.
+//   - X'07' command not supported: UDP ASSOCIATE or an unknown command.
+//   - X'02' not allowed: BIND without Options.Listen.
+//   - X'04' host unreachable: the domain name is empty.
+//   - X'01' general failure: CONNECT to port 0. BIND accepts port 0, because it does not compare the port.
+//
+// A command whose version is not 5 gets no reply, because its sender does not speak SOCKS5.
+//
 // Each direction is relayed until its own end: when one side has finished sending, the other one gets
 // the end of the stream and can still send. The session ends when both sides have finished or when relaying
 // fails in one direction. Read and Write of conn run at the same time then, and also while BIND waits for

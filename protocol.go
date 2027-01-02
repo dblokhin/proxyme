@@ -54,6 +54,11 @@ const (
 	ipv6       addressType = 4
 )
 
+// known tells whether the form of an address of this type is known.
+func (a addressType) known() bool {
+	return a == ipv4 || a == domainName || a == ipv6
+}
+
 // protocol commands
 type commandType uint8
 
@@ -105,7 +110,7 @@ type state struct {
 	conn    io.ReadWriteCloser // client connection
 	methods []authMethod       // proposed authenticate methods by client
 	method  authHandler        // chosen authenticate method (handler)
-	command commandRequest     // clients validated command to SOCKS5 server
+	command commandRequest     // command of the client to SOCKS5 server
 	status  commandStatus      // server reply/result on command
 
 	// stream is what the client sends after its command, nil until the session starts to read it. From then on
@@ -190,19 +195,19 @@ func authenticate(state *state) (transition, error) {
 func getCommand(state *state) (transition, error) {
 	var msg commandRequest
 
-	if _, err := msg.ReadFrom(state.conn); err != nil {
-		// ReadFrom can return errInvalidAddrType:
-		// we stop reading tcp input stream when encounter invalid address type,
-		// because don't know how to parse payload.
-		// that's why we need to close connection (return nil transition).
-
+	// A command with an unknown address type is read as far as possible, and validate refuses it.
+	if _, err := msg.ReadFrom(state.conn); err != nil && !errors.Is(err, errInvalidAddrType) {
 		return nil, fmt.Errorf("sock read: %w", err)
-	}
-	if err := msg.validate(); err != nil {
-		return nil, err
 	}
 
 	state.command = msg
+
+	if err := msg.validate(); err != nil {
+		if msg.version != protoVersion {
+			return nil, err // the sender does not speak SOCKS5 and would not understand a reply
+		}
+		return reject(state, statusOf(err), err)
+	}
 
 	switch msg.commandType {
 	case connect:
@@ -213,8 +218,7 @@ func getCommand(state *state) (transition, error) {
 		return runUDPAssoc, nil
 
 	default:
-		state.status = notSupported
-		return failCommand, fmt.Errorf("unsupported command: %d", msg.commandType)
+		return reject(state, notSupported, fmt.Errorf("unsupported command: %d", msg.commandType))
 	}
 }
 
@@ -242,28 +246,14 @@ func runConnect(state *state) (transition, error) {
 		return state.opts.connect(ctx, addrType, addr, port)
 	})
 	if err != nil {
-		status := sockFailure
-		switch {
-		case errors.Is(err, ErrNotAllowed):
-			status = notAllowed
-		case errors.Is(err, ErrHostUnreachable):
-			status = hostUnreachable
-		case errors.Is(err, ErrConnectionRefused):
-			status = connectionRefused
-		case errors.Is(err, ErrNetworkUnreachable):
-			status = networkUnreachable
-		case errors.Is(err, ErrTTLExpired):
-			status = ttlExpired
-		}
-
-		return reject(state, status, err)
+		return reject(state, statusOf(err), err)
 	}
 	defer conn.Close() // nolint
 
 	// The client already has this connection, the address only informs it. BIND has to fail without an address.
 	reply, err := successReply(conn.LocalAddr())
 	if err != nil {
-		reply = commandReply{rep: succeeded, addressType: ipv4, addr: net.IPv4zero.To4()}
+		reply = replyWithoutAddress(succeeded)
 	}
 
 	if err := sendReply(state, reply); err != nil {
@@ -275,7 +265,27 @@ func runConnect(state *state) (transition, error) {
 	return nil, link(state, conn)
 }
 
-// reject ends the command that has failed with err. The client gets a reply with the given status,
+// statusOf returns the status that tells the client the reason err.
+func statusOf(err error) commandStatus {
+	switch {
+	case errors.Is(err, ErrNotAllowed):
+		return notAllowed
+	case errors.Is(err, ErrHostUnreachable):
+		return hostUnreachable
+	case errors.Is(err, ErrConnectionRefused):
+		return connectionRefused
+	case errors.Is(err, ErrNetworkUnreachable):
+		return networkUnreachable
+	case errors.Is(err, ErrTTLExpired):
+		return ttlExpired
+	case errors.Is(err, errInvalidAddrType):
+		return addressNotSupported
+	default:
+		return sockFailure
+	}
+}
+
+// reject ends the command that is refused or has failed with err. The client gets a reply with the given status,
 // or ttlExpired if a time limit has expired, or no reply if the session is stopped or the client has left.
 func reject(state *state, status commandStatus, err error) (transition, error) {
 	if errors.Is(err, errStopped) || errors.Is(err, errLeft) {
@@ -288,6 +298,11 @@ func reject(state *state, status commandStatus, err error) (transition, error) {
 	}
 
 	return failCommand, err
+}
+
+// replyWithoutAddress is a reply whose address is unknown, 0.0.0.0:0 stands for it.
+func replyWithoutAddress(status commandStatus) commandReply {
+	return commandReply{rep: status, addressType: ipv4, addr: net.IPv4zero.To4()}
 }
 
 // successReply is the reply to a command that has succeeded with the address addr. It fails if addr is unknown.
@@ -324,6 +339,9 @@ func failCommand(state *state) (transition, error) {
 		addressType: state.command.addressType,
 		addr:        state.command.addr,
 		port:        state.command.port,
+	}
+	if !state.command.addressType.known() {
+		reply = replyWithoutAddress(state.status)
 	}
 
 	if err := sendReply(state, reply); err != nil {
@@ -363,6 +381,9 @@ func expectedPeers(state *state) (peers, error) {
 	}
 
 	name := string(state.command.addr)
+	if name == "" {
+		return nil, errEmptyName
+	}
 	if addr, err := netip.ParseAddr(name); err == nil {
 		return peers{addr.AsSlice()}, nil
 	}
