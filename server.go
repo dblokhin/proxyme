@@ -162,6 +162,13 @@ type Options struct {
 	// of the system, also if Connect is specified. If it has no address, the client gets
 	// the reply X'04' (host unreachable).
 	//
+	// The first reply tells the client where the peer has to connect: the address that Addr() of the listener returns,
+	// unchanged. It has to be one that the peer can reach, the proxy neither checks nor replaces it. A listener on all
+	// addresses, for example of net.Listen("tcp", ":0"), returns 0.0.0.0 or ::, so the client gets zeros and has to know
+	// the address itself. To report a usable one, for example the external address of a proxy behind NAT, wrap
+	// the listener in a type whose Addr() returns it as a *net.TCPAddr. If NAT changes the port, Addr()
+	// has to name the external port. README.md has an example.
+	//
 	// The listener is closed as soon as the peer is accepted, before the client gets the second reply. While BIND
 	// waits for the peer, the proxy reads from the client. If the client closes its connection, the wait ends at once:
 	// the listener and the client connection are closed, and onError of Handle gets the error of this Read, io.EOF

@@ -86,6 +86,27 @@ An expired limit is reported to `onError` by an error that matches `os.ErrDeadli
 socks5.HandleContext(ctx, conn, onError)
 ```
 
+### The address that BIND reports
+The first reply to BIND tells the client where the peer has to connect. It names the address that `Addr()` of
+the listener from `Options.Listen` returns, unchanged. This has to be an address that the peer can connect to: the proxy
+neither checks nor replaces it.
+
+- A listener on all addresses, for example from `net.Listen("tcp", ":0")`, returns `0.0.0.0` or `::`. The client then
+  gets zeros and has to know the address of the proxy itself.
+- To report a usable address, for example the external one of a proxy behind NAT, wrap the listener. `Addr()` has to
+  return a `*net.TCPAddr`:
+```go
+type externalListener struct {
+	net.Listener
+	ip net.IP // the external address, for example 203.0.113.4
+}
+
+func (l externalListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: l.ip, Port: l.Listener.Addr().(*net.TCPAddr).Port}
+}
+```
+- If NAT changes the port, `Addr()` has to name the external port and not the one of the listener.
+
 ### Waiting for the peer of BIND
 The listener is closed as soon as the expected peer is accepted. It is also closed, together with the client connection,
 when the client leaves while BIND waits: the proxy reads from the client during the wait, and `onError` gets the error
