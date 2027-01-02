@@ -126,6 +126,9 @@ type Options struct {
 	//  o  X'05' Connection refused
 	//  o  X'06' TTL expired
 	//
+	// The default connect reports its failures by the same errors: ErrHostUnreachable also if a domain name cannot be
+	// resolved, ErrTTLExpired if the system gives up because nobody answers.
+	//
 	// addressType here is type of addr in terms of SOCKS5 RFC1928, it's guarantee that value will be on of those:
 	// o  ATYP   address type of following address
 	//    o  IP V4 address: X'01' -> addr contains net.IP
@@ -236,7 +239,7 @@ func New(opts Options) (*SOCKS5, error) {
 	}
 
 	// set up CONNECT command callback
-	connectFn := defaultConnect
+	connectFn := defaultConnect(new(net.Dialer).DialContext)
 	connectTimeout := cmp.Or(opts.ConnectTimeout, DefaultConnectTimeout)
 	if opts.Connect != nil {
 		// use custom fn, it sets its own limits
