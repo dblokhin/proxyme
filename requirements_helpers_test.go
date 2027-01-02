@@ -302,8 +302,9 @@ type tunnel struct {
 // openTunnel is such a session while it relays. With GSSAPI its client speaks through a gssClient.
 type openTunnel struct {
 	*session
-	server    endingConn // the end of the remote side
-	stillOpen []string   // what the proxy has not closed when Handle returned, to be read after that
+	server      endingConn // the end of the remote side
+	stillOpen   []string   // what the proxy has not closed when Handle returned, to be read after that
+	openAtError []string   // the same when onError was called
 }
 
 // tunnels are the sessions after CONNECT and BIND, with the idle limit and without it. Without it the library may relay
@@ -359,14 +360,21 @@ func (o tunnel) open(t *testing.T) *openTunnel {
 
 	var held net.Conn // the proxy's end of the connection to the client
 	res := &openTunnel{}
-	serve := func(conn io.ReadWriteCloser, onError func(error)) {
-		svc.HandleContext(cmp.Or(o.ctx, context.Background()), conn, onError)
+	open := func() (names []string) {
 		if !closedByHolder(held) {
-			res.stillOpen = append(res.stillOpen, "client")
+			names = append(names, "client")
 		}
 		if !closedByHolder(remote.proxy) {
-			res.stillOpen = append(res.stillOpen, "remote side")
+			names = append(names, "remote side")
 		}
+		return names
+	}
+	serve := func(conn io.ReadWriteCloser, onError func(error)) {
+		svc.HandleContext(cmp.Or(o.ctx, context.Background()), conn, func(err error) {
+			res.openAtError = append(res.openAtError, open()...)
+			onError(err)
+		})
+		res.stillOpen = open()
 	}
 	res.session = start(t, serve, func(conn net.Conn) io.ReadWriteCloser {
 		held = conn
@@ -409,6 +417,16 @@ func (o *openTunnel) expectReleased() []error {
 	errs := o.expectReturn()
 	require.Empty(o.t, o.stillOpen, "connections that were still open when Handle returned, onError got %q", errs)
 	return errs
+}
+
+// expectReported is expectReleased for a session whose only error matches want. Both connections were closed before
+// onError got it.
+func (o *openTunnel) expectReported(want error) {
+	o.t.Helper()
+	errs := o.expectReleased()
+	require.Len(o.t, errs, 1, "calls of onError")
+	require.ErrorIs(o.t, errs[0], want)
+	require.Empty(o.t, o.openAtError, "connections that were still open when onError was called")
 }
 
 // expectFinished is expectReleased for a session that has not failed.
@@ -1148,16 +1166,8 @@ func (s *session) run(exchanges []exchange) {
 	}
 }
 
-// thenClose is Handle in a program that closes the connection afterwards, so the client sees when its session is over.
-func thenClose(svc *SOCKS5) serveFunc {
-	return func(conn io.ReadWriteCloser, onError func(error)) {
-		defer conn.Close() // nolint
-		svc.Handle(conn, onError)
-	}
-}
-
-// sendRest lets the client send the last messages in one piece and returns everything that it still gets until its
-// session is over, see thenClose. The proxy may leave a part of the messages unread. The client keeps its own end open.
+// sendRest lets the client send the last messages in one piece and returns everything that it still gets until Handle
+// closes its connection. The proxy may leave a part of the messages unread. The client keeps its own end open.
 func (s *session) sendRest(messages ...[]byte) []byte {
 	s.t.Helper()
 	go func() { _, _ = s.client.Write(bytes.Join(messages, nil)) }()

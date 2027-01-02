@@ -167,7 +167,7 @@ func TestBind_unknownListenerAddress(t *testing.T) {
 					resolve: ms.operations.Resolve,
 				}
 
-				s := startMemoryBind(t, thenClose(svc), clientKinds[0].wrap, bindToIP(net.IPv4zero.To4()))
+				s := startMemoryBind(t, svc.Handle, clientKinds[0].wrap, bindToIP(net.IPv4zero.To4()))
 				s.expectReply(sockFailure)
 				expectStream(t, s.client, nil)
 				require.Len(t, s.expectReturn(), 1, "calls of onError")
@@ -218,7 +218,7 @@ func TestBind_unknownPeerAddress(t *testing.T) {
 // expectConnectFails requests a CONNECT and checks the only reply and the only error.
 func expectConnectFails(t *testing.T, svc *SOCKS5, request []byte, status commandStatus, reason error) {
 	t.Helper()
-	s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+	s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 	s.greet()
 	s.send(request...)
 	s.expectReply(status)
@@ -378,8 +378,8 @@ func uncalled(t *testing.T) *MockOperations {
 }
 
 // afterEachLogin runs the command in a session of its own after every kind of authentication. Each session gets its own
-// handler from newHandler. The client keeps its connection open and waits for the end, which comes when Handle has
-// returned and its caller has closed the connection.
+// handler from newHandler. The client keeps its connection open and waits for the end, which comes when Handle closes
+// it.
 func afterEachLogin(t *testing.T, command []byte, newHandler func(t *testing.T) *SOCKS5,
 	check func(t *testing.T, got refusal)) {
 	t.Helper()
@@ -395,10 +395,7 @@ func afterEachLogin(t *testing.T, command []byte, newHandler func(t *testing.T) 
 				socks5 := newHandler(t)
 				socks5.auth = auth
 
-				s := startUnbufferedSession(t, func(conn io.ReadWriteCloser, onError func(error)) {
-					defer conn.Close() // nolint
-					socks5.Handle(conn, onError)
-				}, clientKinds[0].wrap)
+				s := startUnbufferedSession(t, socks5.Handle, clientKinds[0].wrap)
 				s.run(login.exchanges)
 
 				go func() { _, _ = s.client.Write(login.pack(command)) }() // the proxy may leave a part of it unread

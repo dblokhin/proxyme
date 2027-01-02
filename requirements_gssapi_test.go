@@ -195,7 +195,7 @@ func TestGSSAuth_noCallAfterComplete(t *testing.T) {
 		gssapi.EXPECT().Decode(gomock.Any()).MaxTimes(1).DoAndReturn(maskGSSAPI{}.Decode)
 		svc := &SOCKS5{auth: byGSSAPI(gssapi), connect: uncalled(t).Connect}
 
-		s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+		s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 		s.run(clientRounds(answers))
 		s.sendRest(gssMessage(gssAuthentication, clientToken(len(answers))))
 		s.expectReturn()
@@ -240,7 +240,7 @@ func TestGSSAuth_noAccessBeforeComplete(t *testing.T) {
 				ms := setupMocks(t, tt.args)
 				svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(clientRounds(tt.args.answers))
 				// The client insists, in case the first message has only ended the authentication.
 				s.sendRest(gssLogin.exchanges[2].request, protectionAndCommand())
@@ -300,7 +300,7 @@ func TestGSSAuth_errorRefusesClient(t *testing.T) {
 				ms := setupMocks(t, tt.args)
 				svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(clientRounds(tt.args.before))
 				token := gssMessage(gssAuthentication, clientToken(len(tt.args.before)))
 				require.Equal(t, []byte{1, 0xff}, s.sendRest(token, protectionAndCommand()))
@@ -810,7 +810,7 @@ func TestGSSNegotiation_unexpectedMessageRefusesClient(t *testing.T) {
 				ms := setupMocks(t, tt.args)
 				svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(clientRounds(tt.args.before))
 				// The client insists, in case the message is only ignored.
 				require.Equal(t, gssRefusal, s.sendRest(tt.args.message, protectionAndCommand()))
@@ -890,7 +890,7 @@ func TestGSSProtection_errorRefusesClient(t *testing.T) {
 					ms := tt.setupMocks(t, usable)
 					svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 
-					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+					s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 					s.run(gssLogin.exchanges[:2])
 					require.Equal(t, gssRefusal, s.sendRest(protectionAndCommand()))
 					s.expectOneError(errRefused)
@@ -1050,7 +1050,7 @@ func TestGSSNegotiation_largestToken(t *testing.T) {
 					expectNoFurtherCall(t, gssapi)
 					svc := &SOCKS5{auth: byGSSAPI(gssapi), connect: operations.Connect, listen: operations.Listen}
 
-					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+					s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 					s.run(clientRounds(stage.before))
 					tt.check(t, s, stage, tt.args)
 				})
@@ -1406,7 +1406,7 @@ func TestGSSCommand_undecodableIsNotCarriedOut(t *testing.T) {
 				svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 				command := gssLogin.pack(commandTo(tt.args.command, localPeer))
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(gssLogin.exchanges)
 				// The client insists, in case only the first message is ignored.
 				require.Empty(t, s.sendRest(command, command), "the client got a reply")
@@ -1476,7 +1476,7 @@ func TestGSSCommand_replyThatCannotBeEncoded(t *testing.T) {
 						listen:  ms.operations.Listen,
 					}
 
-					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+					s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 					s.run(gssLogin.exchanges)
 					require.Empty(t, s.sendRest(gssLogin.pack(commandTo(tt.command, namedPeer))), "the client got a reply")
 					s.expectOneError(errRefused)
@@ -1493,7 +1493,10 @@ func TestGSSCommand_replyThatCannotBeEncoded(t *testing.T) {
 // the other direction or for IdleTimeout. This holds after CONNECT and BIND, with and without IdleTimeout.
 // Reason: relaying has failed in one direction, and this ends the session, see TestHalfClose_failureEndsSession.
 //
-// Whether onError is called is not promised.
+// onError gets exactly one error, which matches the one of the method.
+// Reason: an error of these methods is a failure on the side of the client, and the client is not gone, see
+// TestRelayFailure_isReportedOnce.
+// Source: issue #23, chosen by the agents.
 func TestGSSRelay_errorEndsSession(t *testing.T) {
 	t.Parallel()
 
@@ -1504,6 +1507,7 @@ func TestGSSRelay_errorEndsSession(t *testing.T) {
 	type mockSet struct {
 		gssapi *MockGSSAPI
 	}
+	errRefused := errors.New("refused by the implementation")
 	portions := []string{"before", "refused", "later"}
 	tests := map[string]struct {
 		args args
@@ -1524,7 +1528,7 @@ func TestGSSRelay_errorEndsSession(t *testing.T) {
 			if !args.usable {
 				res = nil
 			}
-			return res, errors.New("refused by the implementation")
+			return res, errRefused
 		}
 		ms.gssapi.EXPECT().AcceptContext(gomock.Any()).DoAndReturn(maskGSSAPI{}.AcceptContext)
 		ms.gssapi.EXPECT().AcceptProtectionLevel(gomock.Any()).DoAndReturn(maskGSSAPI{}.AcceptProtectionLevel)
@@ -1561,7 +1565,9 @@ func TestGSSRelay_errorEndsSession(t *testing.T) {
 
 					expectAfter(t, 0, func() {
 						expectStream(t, to, []byte(portions[0]))
-						s.expectBothClosed(s.raw, remote)
+						errs := s.expectBothClosed(s.raw, remote)
+						require.Len(t, errs, 1, "calls of onError")
+						require.ErrorIs(t, errs[0], errRefused)
 					})
 				})
 			})

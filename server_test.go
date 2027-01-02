@@ -139,7 +139,8 @@ func TestSOCKS5_Handle(t *testing.T) {
 	setupMocks := func(t *testing.T) mockSet {
 		ms := mockSet{NewMockConn(gomock.NewController(t))}
 		expectReads(ms.conn, step{"", io.EOF})
-		return ms // the caller closes the connection, not Handle
+		ms.conn.EXPECT().Close()
+		return ms
 	}
 
 	tests := map[string]struct {

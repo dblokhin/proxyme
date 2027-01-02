@@ -144,6 +144,7 @@ func TestWholeMessage_negotiationReplyInOneWrite(t *testing.T) {
 		ms := mockSet{NewMockConn(gomock.NewController(t)), maskGSSAPI{}}
 		expectData(ms.conn, requests(args.exchanges))
 		expectWrites(t, ms.conn, io.Discard, replies(args.exchanges)...)
+		ms.conn.EXPECT().Close().MaxTimes(1)
 		return ms
 	}
 
@@ -674,7 +675,7 @@ func TestWholeMessage_actsWithoutFurtherByte(t *testing.T) {
 					handshakeTimeout: time.Hour, // far longer than the test waits
 				}
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(tt.args.before)
 				tt.check(t, s, tt.args)
 			})
@@ -718,7 +719,7 @@ func TestWholeMessage_unknownAddressTypeIsRefusedAtOnce(t *testing.T) {
 					handshakeTimeout: time.Hour, // far longer than the test waits
 				}
 
-				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+				s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 				s.run(tt.args.login.exchanges)
 				s.sendRest(tt.args.login.pack([]byte{protoVersion, uint8(tt.args.command), 0, tt.args.addrType}))
 				s.expectOneError(errInvalidAddrType)

@@ -1,13 +1,16 @@
 package proxyme
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -305,7 +308,8 @@ func TestHalfClose_failureEndsSession(t *testing.T) {
 //
 // There is one exception: if the other side is still sending at this moment, it may lose the end of the data. The session
 // ends at this moment all the same. It also ends at this moment if the connection to the remote server has failed and
-// its data has come to an end.
+// its data has come to an end. Then onError is not called if the server is gone, see
+// TestServerFailure_clientGetsWholeAnswer.
 // Reason: the system drops what a side has not got yet if its connection is closed while it is sending. Waiting for it
 // would delay the end of every download over such a connection. The remedy is to give the connection the method.
 // Source: the owner, issue #27.
@@ -546,7 +550,8 @@ var serverKinds = append([]connKind{{"own CloseWrite", func(c net.Conn) net.Conn
 // Source: the owner.
 //
 // When the client has finished sending too and has got the answer, both connections are closed, and Handle returns.
-// onError is not called.
+// onError is not called if the server is gone, which means that the error of its connection is one of those that
+// the documentation of Handle names for this.
 // Reason: if the proxy closed while data of the client is unread, the system would reset the connection and throw away
 // what the client does not have yet.
 // Source: the owner.
@@ -648,8 +653,9 @@ func TestServerFailure_clientGetsWholeAnswerOverTCP(t *testing.T) {
 }
 
 // If the client does not finish or does not take the answer, the session ends 30 s after the connection to the remote
-// server has failed for the first time: both connections are closed, and Handle returns. onError is not called. It makes
-// no difference whether the client goes on sending, is silent or does not read. There is no option for the 30 s.
+// server has failed for the first time: both connections are closed, and Handle returns. onError is not called if
+// the server is gone, see TestServerFailure_clientGetsWholeAnswer. It makes no difference whether the client goes on
+// sending, is silent or does not read. There is no option for the 30 s.
 // Reason: a session without a server must not stay. 30 s is the length of the other default limits of this kind.
 // Source: the owner.
 func TestServerFailure_sessionEndsAfter30Seconds(t *testing.T) {
@@ -826,5 +832,467 @@ func TestServerFailure_idleTimeoutApplies(t *testing.T) {
 				s.expectReleased()
 			})
 		})
+	}
+}
+
+// The tests TestRelayFailure_* hold the promises about which failures reach onError while the session relays data, after
+// CONNECT and BIND alike. When the session ends and what the two sides get is the matter of TestHalfClose_* and
+// TestServerFailure_*.
+// Source of all of them: issue #23. "The owner" and "chosen by the agents" in their comments refer to it.
+
+// goneErrors are the errors by which a side is gone, in the forms that connections return.
+var goneErrors = map[string]error{
+	"unexpected end": io.ErrUnexpectedEOF,
+	"closed pipe":    io.ErrClosedPipe,
+	"closed":         &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed},
+	"reset":          systemError(syscall.ECONNRESET),
+	"aborted":        systemError(syscall.ECONNABORTED),
+	"broken pipe":    systemError(syscall.EPIPE),
+	"not connected":  systemError(syscall.ENOTCONN),
+	"timed out":      systemError(syscall.ETIMEDOUT),
+}
+
+// systemError is an error of the system as the package net returns it.
+func systemError(code syscall.Errno) error {
+	return &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", code)}
+}
+
+// realErrors are some of the errors by which a side is not gone.
+var realErrors = map[string]error{
+	"own deadline": &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
+	"other error":  errors.New("failed by the test"),
+}
+
+// failingConn is the proxy's end of a connection in memory whose Read and Write fail with the errors of the test. Read
+// does this instead of bringing the end of the stream, Write when the other end takes nothing more. Without an error
+// of the test they work as always. They also fail so after the proxy has closed the connection.
+type failingConn struct {
+	*memoryConn
+	readErr, writeErr error
+}
+
+func (c *failingConn) Read(p []byte) (int, error) {
+	n, err := c.memoryConn.Read(p)
+	if err != nil && c.readErr != nil {
+		err = c.readErr
+	}
+	return n, err
+}
+
+func (c *failingConn) Write(p []byte) (int, error) {
+	n, err := c.memoryConn.Write(p)
+	if err != nil && c.writeErr != nil {
+		err = c.writeErr
+	}
+	return n, err
+}
+
+// copyingConn is a failingConn to which io.Copy leaves the copying, as it does for *net.TCPConn. Its empty Write does
+// not wait for the other end and fails only if the connection has failed, as that of *net.TCPConn.
+type copyingConn struct{ *failingConn }
+
+func (c copyingConn) ReadFrom(src io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{c}, src)
+}
+
+func (c copyingConn) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		return c.failingConn.Write(p)
+	}
+	if err := c.out.SetWriteDeadline(time.Time{}); err != nil { // the other end or this one is closed
+		return 0, cmp.Or(c.writeErr, err)
+	}
+	return 0, nil
+}
+
+// relayFailure is a failure of one connection while the session relays data.
+type relayFailure struct {
+	client  bool // the connection to the client fails, otherwise the one to the remote side
+	reading bool // reading from it fails, otherwise writing to it
+	err     error
+}
+
+func (f relayFailure) String() string {
+	side, operation := "remote side", "writing"
+	if f.client {
+		side = "client"
+	}
+	if f.reading {
+		operation = "reading"
+	}
+	return side + ", " + operation
+}
+
+// failuresWith are the failures of both sides with the error.
+func failuresWith(err error) []relayFailure {
+	return []relayFailure{{true, true, err}, {true, false, err}, {false, true, err}, {false, false, err}}
+}
+
+// failing prepares a tunnel in memory for the failures. If copying is set, its connections are of the kind copyingConn.
+func (o tunnel) failing(copying bool, failures ...relayFailure) tunnel {
+	wrap := func(c net.Conn, client bool) endingConn {
+		conn := &failingConn{memoryConn: c.(*memoryConn)}
+		for _, f := range failures {
+			switch {
+			case f.client != client:
+			case f.reading:
+				conn.readErr = f.err
+			default:
+				conn.writeErr = f.err
+			}
+		}
+		if copying {
+			return copyingConn{conn}
+		}
+		return conn
+	}
+	o.client = func(c net.Conn) io.ReadWriteCloser { return wrap(c, true) }
+	o.server = func(c net.Conn) net.Conn { return wrap(c, false) }
+	return o
+}
+
+// happen lets the failure happen now.
+func (f relayFailure) happen(s *openTunnel) {
+	s.t.Helper()
+	broken, other := s.ends(f.client)
+	if f.reading {
+		require.NoError(s.t, broken.CloseWrite())
+		return
+	}
+	stopReading(s.t, broken)
+	sendUntilClosed(s.t, other)
+}
+
+// lasts tells how long the session goes on after the failure if nobody does anything more.
+func (f relayFailure) lasts() time.Duration {
+	if f.client {
+		return 0
+	}
+	return serverFailureLimit
+}
+
+// forEachFailingTunnel runs the test for each way to relay, and for connections that copy by themselves and that do not.
+func forEachFailingTunnel(t *testing.T, name string, test func(t *testing.T, o tunnel), failures ...relayFailure) {
+	t.Helper()
+	for tunnelName, o := range tunnels(false) {
+		for kind, copying := range map[string]bool{"": false, ", copying by itself": true} {
+			o.failing(copying, failures...).run(t, name+", "+tunnelName+kind, test)
+		}
+	}
+}
+
+// If the client or the remote server is gone, onError is not called. It is gone if reading from its connection or writing
+// to it fails with an error that matches io.ErrUnexpectedEOF, io.ErrClosedPipe, net.ErrClosed, ECONNRESET, ECONNABORTED,
+// EPIPE, ENOTCONN or ETIMEDOUT.
+// Reason: clients and servers leave every day, and nobody can act on it. It would flood the log of a proxy.
+// Source: chosen by the agents.
+func TestRelayFailure_goneSideIsNotReported(t *testing.T) {
+	t.Parallel()
+
+	for name, err := range goneErrors {
+		for _, f := range failuresWith(err) {
+			forEachFailingTunnel(t, f.String()+", "+name, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				f.happen(s)
+				expectAfter(t, f.lasts(), s.expectFinished)
+			}, f)
+		}
+	}
+}
+
+// If reading from the client or from the remote server, or writing to it, fails with any other error, onError is called
+// exactly once, with an error that matches the failure, after both connections have been closed and before Handle returns.
+// The session ends as always: at once after a failure of the client, at the latest 30 s after one of the server.
+// Reason: the session was cut off, and the reason is one that the owner of the proxy can act on. After a failure of
+// the server the client gets an ordinary end, so nobody else can tell that the answer was cut.
+// Source: chosen by the agents for the client, the owner for the server.
+func TestRelayFailure_isReportedOnce(t *testing.T) {
+	t.Parallel()
+
+	for name, err := range realErrors {
+		for _, f := range failuresWith(err) {
+			forEachFailingTunnel(t, f.String()+", "+name, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				f.happen(s)
+				expectAfter(t, f.lasts(), func() { s.expectReported(err) })
+			}, f)
+		}
+	}
+}
+
+// The same promise for a deadline that a connection sets itself for each Read or Write: a download whose client stops
+// reading after 3 MB, a client or a server that is silent, a server that does not read. onError gets one error that
+// matches os.ErrDeadlineExceeded.
+// Reason: the program learns that its own deadline has cut the session.
+// Source: as above.
+func TestRelayFailure_deadlineOfConnectionIsReported(t *testing.T) {
+	t.Parallel()
+	const limit = time.Minute
+
+	type args struct {
+		client, server limitedConn // the limits, the connection is added later
+	}
+	tests := map[string]struct {
+		args  args
+		act   func(t *testing.T, s *openTunnel)
+		after time.Duration
+	}{
+		"client stops reading": {args{client: limitedConn{write: limit}}, func(t *testing.T, s *openTunnel) {
+			download, sent := pattern(4<<20), make(chan struct{})
+			go func() {
+				defer close(sent)
+				_, _ = s.server.Write(download) // fails when the session is over
+			}()
+			t.Cleanup(func() { <-sent })
+			expectSame(t, receive(t, s.client, 3<<20), download[:3<<20])
+		}, limit},
+		"client is silent": {args{client: limitedConn{read: limit}}, func(*testing.T, *openTunnel) {}, limit},
+		"server is silent": {
+			args{server: limitedConn{read: limit}}, func(*testing.T, *openTunnel) {}, limit + serverFailureLimit,
+		},
+		"server does not read": {args{server: limitedConn{write: limit}}, func(t *testing.T, s *openTunnel) {
+			sendUntilClosed(t, s.client)
+		}, limit + serverFailureLimit},
+	}
+
+	for name, tt := range tests {
+		for tunnelName, o := range tunnels(false) {
+			o.client = func(c net.Conn) io.ReadWriteCloser { return tt.args.client.on(c) }
+			o.server = func(c net.Conn) net.Conn { return tt.args.server.on(c) }
+			o.run(t, name+", "+tunnelName, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				tt.act(t, s)
+				expectAfter(t, tt.after, func() { s.expectReported(os.ErrDeadlineExceeded) })
+			})
+		}
+	}
+}
+
+// limitedConn is a connection in memory that sets a deadline for each Read and Write. 0 means none.
+type limitedConn struct {
+	*memoryConn
+	read, write time.Duration
+}
+
+func (c limitedConn) on(conn net.Conn) limitedConn {
+	c.memoryConn = conn.(*memoryConn)
+	return c
+}
+
+func (c limitedConn) Read(p []byte) (int, error) {
+	if c.read > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(c.read))
+	}
+	return c.memoryConn.Read(p)
+}
+
+func (c limitedConn) Write(p []byte) (int, error) {
+	if c.write > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(c.write))
+	}
+	return c.memoryConn.Write(p)
+}
+
+// The same promise for a message of a GSSAPI client that is no valid message of RFC 1961 with data: the session ends at
+// once, and onError gets one error that names what is wrong.
+// Reason: as above, the client is there, but it cannot be understood.
+// Source: chosen by the agents.
+func TestRelayFailure_invalidGSSAPIMessageIsReported(t *testing.T) {
+	t.Parallel()
+	otherVersion := gssMessage(gssEncapsulation, mask([]byte("data")))
+	otherVersion[0] = subnVersion + 1
+
+	tests := map[string]struct {
+		message []byte
+		want    error
+	}{
+		"other version": {otherVersion, errInvalidSubnVersion},
+		"other type":    {gssMessage(gssAuthentication, mask([]byte("data"))), errInvalidMessageType},
+	}
+
+	for name, tt := range tests {
+		for tunnelName, o := range tunnels(false) {
+			o.gss = true
+			o.run(t, name+", "+tunnelName, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				expectRelayed(t, s.client, s.server)
+				expectAfter(t, 0, func() {
+					_, err := s.client.(*gssClient).Conn.Write(tt.message)
+					require.NoError(t, err, "client write")
+					s.expectReported(tt.want)
+				})
+			})
+		}
+	}
+}
+
+// Before a failure of the remote server is reported, the client gets everything that has arrived from the server, and
+// then the end of the stream. The session ends when the client has finished too, or at once if the connection of
+// the client has no working CloseWrite. Then onError gets the failure.
+// Reason: the report changes nothing about what the client gets.
+// Source: the owner.
+func TestRelayFailure_ofServerIsReportedAfterAnswer(t *testing.T) {
+	t.Parallel()
+	failure := relayFailure{reading: true, err: realErrors["other error"]}
+
+	for name, o := range tunnels(false) {
+		o = o.failing(false, failure)
+		o.run(t, name+", client finishes", func(t *testing.T, o tunnel) {
+			s := o.open(t)
+			answer := pattern(1 << 20)
+			passOn(t, s.server, s.client.(endingConn), answer)
+			time.Sleep(10 * time.Second)
+			require.False(t, isClosed(s.done), "the session has ended before the client has finished")
+			expectAfter(t, 0, func() {
+				require.NoError(t, s.client.(endingConn).CloseWrite())
+				s.expectReported(failure.err)
+			})
+		})
+		for _, kind := range notEndingKinds {
+			o := o
+			o.client = func(c net.Conn) io.ReadWriteCloser { return kind.wrap(c) }
+			o.run(t, name+", client has "+kind.name, func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				expectAfter(t, 0, func() {
+					passOn(t, s.server, s.client.(endingConn), pattern(1<<20))
+					s.expectReported(failure.err)
+				})
+			})
+		}
+	}
+}
+
+// If there are several failures in one session, on one side or on both, onError gets only the first one by which a side
+// is not gone. A failure by which a side is gone hides no later one.
+// Reason: a session has one outcome, and the first real failure is its cause.
+// Source: chosen by the agents.
+func TestRelayFailure_firstOneIsReported(t *testing.T) {
+	t.Parallel()
+	first, second := errors.New("first failure"), errors.New("second failure")
+	gone := io.ErrUnexpectedEOF
+
+	tests := make(map[string]struct {
+		failures []relayFailure
+		want     error
+	})
+	for errorsName, e := range map[string]struct{ first, second, want error }{
+		"two real ones":       {first, second, first},
+		"real one, then gone": {first, gone, first},
+		"gone, then real one": {gone, second, second},
+	} {
+		for name, failures := range map[string][]relayFailure{
+			"server reading, client reading": {{false, true, e.first}, {true, true, e.second}},
+			"server writing, client reading": {{false, false, e.first}, {true, true, e.second}},
+			"server writing, client writing": {{false, false, e.first}, {true, false, e.second}},
+			"server reading, server writing": {{false, true, e.first}, {false, false, e.second}},
+			"server writing, server reading": {{false, false, e.first}, {false, true, e.second}},
+		} {
+			tests[errorsName+", "+name] = struct {
+				failures []relayFailure
+				want     error
+			}{failures, e.want}
+		}
+	}
+
+	for name, tt := range tests {
+		for _, pause := range []time.Duration{10 * time.Second, serverFailureLimit - time.Nanosecond} {
+			forEachFailingTunnel(t, name+" after "+pause.String(), func(t *testing.T, o tunnel) {
+				s := o.open(t)
+				tt.failures[0].happen(s)
+				time.Sleep(pause)
+				rest := serverFailureLimit - pause // the limit begins with the first failure
+				if tt.failures[1].client {
+					rest = 0
+				}
+				tt.failures[1].happen(s)
+				expectAfter(t, rest, func() { s.expectReported(tt.want) })
+			}, tt.failures...)
+		}
+	}
+}
+
+// sessionStops are the two ways in which a session is ended from outside after the time: the end of the context or
+// IdleTimeout.
+var sessionStops = map[string]struct {
+	prepare func(t *testing.T, o tunnel, after time.Duration) tunnel
+	want    error
+}{
+	"context": {func(t *testing.T, o tunnel, after time.Duration) tunnel {
+		ctx, cancel := context.WithTimeout(t.Context(), after)
+		t.Cleanup(cancel)
+		o.ctx = ctx
+		return o
+	}, context.DeadlineExceeded},
+	"IdleTimeout": {func(_ *testing.T, o tunnel, after time.Duration) tunnel {
+		o.idleTimeout = after
+		return o
+	}, os.ErrDeadlineExceeded},
+}
+
+// If the client side fails at the very moment when the context ends or IdleTimeout expires, onError is called exactly
+// once, with one of the two errors.
+// Reason: the two cannot be put in order, but a session has one outcome.
+// Source: chosen by the agents.
+func TestRelayFailure_atEndOfSessionIsOneError(t *testing.T) {
+	t.Parallel()
+	const after = 10 * time.Second
+	const repeat = 50 // what happens at the same moment has no fixed order
+	failure := errors.New("failed by the test")
+
+	for stopName, stop := range sessionStops {
+		for relayName, command := range relayCommands {
+			for _, f := range failuresWith(failure)[:2] { // those of the client
+				t.Run(stopName+", "+relayName+", "+f.String(), func(t *testing.T) {
+					t.Parallel()
+					for range repeat {
+						synctest.Test(t, func(t *testing.T) {
+							s := stop.prepare(t, tunnel{command: command}.failing(false, f), after).open(t)
+							if !f.reading {
+								stopReading(t, s.client) // nothing fails before there is data to write
+							}
+							go func() {
+								time.Sleep(after)
+								if f.reading {
+									_ = s.client.(endingConn).CloseWrite()
+								} else {
+									_, _ = s.server.Write([]byte("data")) // fails if the session is over
+								}
+							}()
+							expectAfter(t, after, func() {
+								errs := s.expectReleased()
+								require.Len(t, errs, 1, "calls of onError")
+								require.True(t, errors.Is(errs[0], failure) || errors.Is(errs[0], stop.want),
+									"onError got %q", errs[0])
+							})
+						})
+					}
+				})
+			}
+		}
+	}
+}
+
+// If the remote server has failed and the context or IdleTimeout ends the session within the 30 s after it, onError gets
+// only the error of the context or the limit and not the failure.
+// Reason: the limits of the user win, and a session has one outcome.
+// Source: chosen by the agents.
+func TestRelayFailure_endOfSessionReplacesFailureOfServer(t *testing.T) {
+	t.Parallel()
+	const after = 20 * time.Second
+	failure := errors.New("failed by the test")
+
+	for stopName, stop := range sessionStops {
+		for relayName, command := range relayCommands {
+			for _, f := range failuresWith(failure)[2:] { // those of the server
+				tunnel{command: command}.run(t, stopName+", "+relayName+", "+f.String(), func(t *testing.T, o tunnel) {
+					s := stop.prepare(t, o.failing(false, f), after).open(t)
+					f.happen(s)
+					expectAfter(t, after, func() {
+						s.expectReported(stop.want)
+						require.NotErrorIs(t, s.expectReturn()[0], failure)
+					})
+				})
+			}
+		}
 	}
 }

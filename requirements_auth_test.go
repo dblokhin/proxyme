@@ -267,7 +267,7 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 					expectNoFurtherAuth(t, ms.auth)
 					svc := ms.handler(t, c.enabled)
 
-					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+					s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 					c.greet(s, tt.args.method)
 					if tt.args.message != nil {
 						s.send(tt.args.message...)
