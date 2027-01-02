@@ -22,81 +22,6 @@ import (
 //
 // Source of all of them: issue #15. "Follows" and "chosen by the agents" in the comments refer to it.
 
-// exchange is a message of the client and the reply of the proxy.
-type exchange struct{ request, reply []byte }
-
-// login is a way to authenticate with the options of loginOptions.
-type login struct {
-	name      string
-	exchanges []exchange
-	gss       bool // what follows is encapsulated
-}
-
-var (
-	longUser = strings.Repeat("u", 255)
-	longPass = strings.Repeat("p", 255)
-
-	noLogin       = login{name: "no authentication", exchanges: []exchange{{[]byte{5, 1, 0}, []byte{5, 0}}}}
-	passwordLogin = login{name: "username and password", exchanges: []exchange{
-		{[]byte{5, 1, 2}, []byte{5, 2}},
-		{credentials("user", "pass"), []byte{1, 0}},
-	}}
-	longestLogin = login{name: "longest greeting, username and password", exchanges: []exchange{
-		{greeting(255, 2), []byte{5, 2}},
-		{credentials(longUser, longPass), []byte{1, 0}},
-	}}
-	gssLogin = login{name: "GSSAPI", gss: true, exchanges: []exchange{
-		{[]byte{5, 1, 1}, []byte{5, 1}},
-		{gssMessage(gssAuthentication, []byte("token")), gssMessage(gssAuthentication, []byte("accepted"))},
-		{gssMessage(gssProtection, mask([]byte{1})), gssMessage(gssProtection, mask([]byte{1}))},
-	}}
-
-	allLogins = []login{noLogin, passwordLogin, longestLogin, gssLogin}
-)
-
-// greeting offers the given number of methods. Nobody knows them except for the last one.
-func greeting(methods int, last byte) []byte {
-	msg := append([]byte{5, byte(methods)}, bytes.Repeat([]byte{0x80}, methods)...)
-	msg[len(msg)-1] = last
-	return msg
-}
-
-func credentials(user, pass string) []byte {
-	msg := append([]byte{1, byte(len(user))}, user...)
-	return append(append(msg, byte(len(pass))), pass...)
-}
-
-// loginOptions allows every login.
-func loginOptions() Options {
-	return Options{
-		Authenticate: func(user, pass []byte) error {
-			switch string(user) + ":" + string(pass) {
-			case "user:pass", longUser + ":" + longPass:
-				return nil
-			}
-			return errors.New("refused by the test")
-		},
-		GSSAPI: func() (GSSAPI, error) { return maskGSSAPI{}, nil },
-	}
-}
-
-// pack gives the bytes that bring the data after the login, with GSSAPI in one message for each part.
-func (l login) pack(parts ...[]byte) []byte {
-	if !l.gss {
-		return bytes.Join(parts, nil)
-	}
-	var res []byte
-	for _, part := range parts {
-		res = append(res, gssMessage(gssEncapsulation, mask(part))...)
-	}
-	return res
-}
-
-// with adds a command and its reply to the exchanges of the login.
-func (l login) with(command, reply []byte) []exchange {
-	return append(slices.Clone(l.exchanges), exchange{l.pack(command), l.pack(reply)})
-}
-
 // commandWith is a command with any type of address. Its port is 80.
 func commandWith(command commandType, addrType addressType, addr []byte) []byte {
 	msg := []byte{protoVersion, uint8(command), 0, uint8(addrType)}
@@ -175,17 +100,6 @@ func startRecorded(t *testing.T, start startFunc, opts Options) recorded {
 		return conn
 	})
 	return recorded{s, conn}
-}
-
-// run sends each message after the reply to the previous one and checks the replies.
-func (s recorded) run(exchanges []exchange) {
-	s.t.Helper()
-	for _, e := range exchanges {
-		s.send(e.request...)
-		if got := s.receive(len(e.reply)); !bytes.Equal(got, e.reply) {
-			s.t.Fatalf("reply %x, want %x", got, e.reply)
-		}
-	}
 }
 
 // expectWrites lets the client leave and checks each call of Write of the whole session.

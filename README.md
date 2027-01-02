@@ -26,6 +26,8 @@ with the exception of the UDP ASSOCIATE command, which may be implemented in the
     - No authentication (anonymous access);
     - Username/Password authentication (rfc1929);
     - GSSAPI SOCKS5 protocol flow (rfc1961);
+    - Several methods can be enabled together, see
+      [Choice of the authentication method](#choice-of-the-authentication-method).
 - Custom BIND command (bind callback).
 - **Time limits**: handshake, connect, BIND and idle sessions are limited by default.
 - **Context support**: a session can be stopped at any moment.
@@ -48,6 +50,22 @@ func main() {
 	}
 }
 ```
+
+### Choice of the authentication method
+`GSSAPI`, `Authenticate` and `AllowNoAuth` of `Options` enable the methods. If a client offers several enabled methods,
+the server uses the first of them in this order, whatever the order of the client is:
+
+1. GSSAPI
+2. Username/Password
+3. No authentication
+
+- There is no second try. A client that the chosen method refuses, for example for a wrong password, is not let in by
+  another method in the same session.
+- `AllowNoAuth` lets in every client that offers "no authentication" and no other enabled method, whatever else is
+  enabled. Leave it off to demand authentication.
+- Some clients offer GSSAPI even if they cannot use it, for example curl with Kerberos support but without a ticket.
+  If `GSSAPI` is enabled, it is chosen for them and they fail, also if `AllowNoAuth` is on. Such a client must not
+  offer GSSAPI, for curl with a username and password this is the option `--socks5-basic`.
 
 ### Time limits and stopping
 Every phase of a session is limited. Zero means the default value, a negative value turns the limit off.
