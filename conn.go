@@ -55,44 +55,47 @@ func (g *gssConn) receive() error {
 	return err
 }
 
+// maxGSSPortion is how much data goes into one message at most. The other half of the largest token is left for what
+// Encode adds. The size has to be safe in advance: Encode numbers the messages, so it cannot be asked again to encode
+// the same data in smaller portions.
+const maxGSSPortion = 1 << 15
+
+// Write returns how many bytes of p have been sent. What the encapsulation adds does not count.
 func (g *gssConn) Write(p []byte) (int, error) {
 	// payload -> encapsulated conn -> gssapi encode -> raw conn
-	const maxChunkSize = 1<<16 - 5
-
-	var (
-		n     int
-		chunk []byte
-	)
-
-	for len(p) > 0 {
-		bound := min(len(p), maxChunkSize)
-		chunk, p = p[:bound], p[bound:]
-
-		token, err := g.gssapi.Encode(chunk)
-		if err != nil {
-			return n, err
+	sent := 0
+	for sent < len(p) {
+		portion := p[sent:min(len(p), sent+maxGSSPortion)]
+		if err := g.send(portion); err != nil {
+			return sent, err
 		}
-
-		msg := gssapiMessage{
-			version:     subnVersion,
-			messageType: gssEncapsulation,
-			token:       token,
-		}
-
-		buf := new(bytes.Buffer)
-		if _, err = msg.WriteTo(buf); err != nil {
-			return n, err
-		}
-
-		nn, err := g.raw.Write(buf.Bytes())
-		n += nn
-
-		if err != nil {
-			return n, err
-		}
+		sent += len(portion)
 	}
 
-	return n, nil
+	return sent, nil
+}
+
+// send puts the data into one message and writes it to the connection beneath.
+func (g *gssConn) send(data []byte) error {
+	token, err := g.gssapi.Encode(data)
+	if err != nil {
+		return err
+	}
+
+	msg := gssapiMessage{
+		version:     subnVersion,
+		messageType: gssEncapsulation,
+		token:       token,
+	}
+
+	var buf bytes.Buffer
+	if _, err := msg.WriteTo(&buf); err != nil {
+		return err
+	}
+
+	_, err = g.raw.Write(buf.Bytes())
+
+	return err
 }
 
 func (g *gssConn) Close() error {

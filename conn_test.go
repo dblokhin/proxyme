@@ -56,3 +56,51 @@ func TestGSSConn_writeKeepsUnreadData(t *testing.T) {
 		t.Errorf("got %q, %v, want %q", got, err, ", data")
 	}
 }
+
+func TestGSSConn_writeCountsSentData(t *testing.T) {
+	tests := []struct {
+		name     string
+		token    int // the size of every token
+		messages int // how many the connection beneath takes
+		sent     int
+		err      error
+	}{
+		{"everything", gssMaxTokenSize, 3, 2*maxGSSPortion + 1, nil},
+		{"connection fails at the first message", gssMaxTokenSize, 0, 0, errUnitWrite},
+		{"connection fails at the last message", gssMaxTokenSize, 2, 2 * maxGSSPortion, errUnitWrite},
+		{"token too large", gssMaxTokenSize + 1, 3, 0, errInvalidTokenSize},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := &failingAfter{left: tt.messages}
+			conn := &gssConn{raw: raw, gssapi: sizedGSSAPI{size: tt.token}}
+			n, err := conn.Write(make([]byte, 2*maxGSSPortion+1))
+			if n != tt.sent || !errors.Is(err, tt.err) {
+				t.Errorf("got %d, %v, want %d, %v", n, err, tt.sent, tt.err)
+			}
+		})
+	}
+}
+
+// sizedGSSAPI encodes any data into a token of the given size.
+type sizedGSSAPI struct {
+	maskGSSAPI
+	size int
+}
+
+func (g sizedGSSAPI) Encode([]byte) ([]byte, error) { return make([]byte, g.size), nil }
+
+// failingAfter is a connection whose Write fails after some successful calls.
+type failingAfter struct {
+	io.ReadWriteCloser
+	left int
+}
+
+func (c *failingAfter) Write(p []byte) (int, error) {
+	if c.left == 0 {
+		return 0, errUnitWrite
+	}
+	c.left--
+	return len(p), nil
+}

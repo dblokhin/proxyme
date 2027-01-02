@@ -71,6 +71,7 @@ type GSSAPI interface {
 	// i.e. gss_seal()/gss_wrap(), and gss_unseal()/ gss_unwrap().
 
 	// Encode produces output token signing/encrypting the data based on protection level.
+	// It gets at most 32 KB of data at once, and the output must be less than 2^16 bytes.
 	Encode(data []byte) (output []byte, err error)
 
 	// Decode verifies/decrypts token and returns payload.
