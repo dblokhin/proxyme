@@ -200,7 +200,7 @@ func Test_upload(t *testing.T) {
 			for _, piece := range tt.args.pieces {
 				pieces = append(pieces, strings.NewReader(piece))
 			}
-			client := io.MultiReader(append(pieces, endedReader{tt.args.end})...)
+			client := io.MultiReader(append(pieces, endedReader{outcome{err: tt.args.end}})...)
 			var failed []error
 			serverFailed := func(err error) { failed = append(failed, err) }
 
@@ -254,7 +254,7 @@ func Test_download(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ms := tt.setupMocks(t)
-			remote := io.MultiReader(strings.NewReader("data"), endedReader{tt.args.end})
+			remote := io.MultiReader(strings.NewReader("data"), endedReader{outcome{err: tt.args.end}})
 			var failed []error
 			serverFailed := func(err error) { failed = append(failed, err) }
 
@@ -316,7 +316,7 @@ func Test_link_tellsFailureFromOrdinaryEnd(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ms := tt.setupMocks(t)
 
-				err := link(&state{conn: ms.client, stream: endedReader{tt.args.end}}, ms.remote)
+				err := link(&state{conn: ms.client, stream: endedReader{outcome{err: tt.args.end}}}, ms.remote)
 				require.ErrorIs(t, err, tt.want)
 
 				close(ms.closed)
@@ -348,6 +348,28 @@ func Test_link_firstFailureCounts(t *testing.T) {
 		start := time.Now() // of the fake clock
 		require.ErrorIs(t, link(&state{conn: client, stream: stream}, remote), errUnitRead)
 		require.Equal(t, afterFailure, time.Since(start))
+	})
+}
+
+// A panic counts more than the failure before it and does not wait for the other direction.
+func Test_link_panicAfterFailure(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const pause = afterFailure / 3
+		ctrl := gomock.NewController(t)
+		client, remote := NewMockTCPConn(ctrl), NewMockTCPConn(ctrl)
+		stream := NewMockConn(ctrl)
+
+		remote.EXPECT().Read(gomock.Any()).Return(0, errUnitRead)
+		client.EXPECT().CloseWrite().Return(nil)
+		stream.EXPECT().Read(gomock.Any()).DoAndReturn(func([]byte) (int, error) {
+			time.Sleep(pause)
+			panic("read")
+		})
+
+		start := time.Now() // of the fake clock
+		require.PanicsWithValue(t, "read", func() { _ = link(&state{conn: client, stream: stream}, remote) })
+		require.Equal(t, pause, time.Since(start))
 	})
 }
 

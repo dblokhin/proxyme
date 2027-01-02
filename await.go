@@ -43,17 +43,13 @@ func (l *limit) extend() {
 	l.timer.Reset(l.duration)
 }
 
-// await returns the result of op, or an interrupted error as soon as the session is stopped or the limit
-// expires. In the second case op is left behind: its result is dropped, and closed if it can be.
+// await returns the result of op, or panics as op does, or returns an interrupted error as soon as the session is
+// stopped or the limit expires. In the last case op is left behind: its outcome is dropped, and a value that can be
+// closed is closed.
 func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
-	type outcome struct {
-		value    T
-		err      error
-		panicked any
-	}
-
 	var (
 		none    T
+		value   T // belongs to op until done has its outcome
 		stopped <-chan struct{}
 		expired <-chan time.Time
 	)
@@ -72,28 +68,23 @@ func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
 	left := make(chan struct{})
 	defer close(left)
 
-	go func() {
-		var res outcome
-		defer func() {
-			res.panicked = recover()
-			select {
-			case done <- res:
-			case <-left:
-				if c, ok := any(res.value).(io.Closer); ok && res.err == nil {
-					_ = c.Close()
-				}
+	start(func() (err error) {
+		value, err = op()
+		return err
+	}, func(res outcome) {
+		select {
+		case done <- res:
+		case <-left:
+			if c, ok := any(value).(io.Closer); ok && res.err == nil {
+				_ = c.Close()
 			}
-		}()
-		res.value, res.err = op()
-	}()
+		}
+	})
 
 	select {
 	case res := <-done:
-		if res.panicked != nil {
-			// op can call functions of the package user, their panics belong to the goroutine of Handle
-			panic(res.panicked)
-		}
-		return res.value, res.err
+		err := res.result()
+		return value, err
 	case <-stopped:
 		return none, fmt.Errorf("%w: %w", errStopped, state.ctx.Err())
 	case <-expired:

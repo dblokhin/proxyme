@@ -44,6 +44,45 @@ func Test_peers_include(t *testing.T) {
 	}
 }
 
+func Test_peers_admit(t *testing.T) {
+	t.Parallel()
+
+	type mockSet struct {
+		conn *MockTCPConn
+	}
+	// comes is a connection whose address is given by remoteAddr and that is closed so many times.
+	comes := func(closes int, remoteAddr func() net.Addr) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ms := mockSet{NewMockTCPConn(gomock.NewController(t))}
+			ms.conn.EXPECT().RemoteAddr().DoAndReturn(remoteAddr)
+			ms.conn.EXPECT().Close().Return(nil).Times(closes)
+			return ms
+		}
+	}
+	admits := func(want bool) func(t *testing.T, admit func() bool) {
+		return func(t *testing.T, admit func() bool) { require.Equal(t, want, admit()) }
+	}
+
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, admit func() bool)
+	}{
+		"peer":     {comes(0, func() net.Addr { return tcpAddr("10.1.2.3", 20) }), admits(true)},
+		"stranger": {comes(1, func() net.Addr { return tcpAddr("10.9.9.9", 20) }), admits(false)},
+		"panic": {comes(1, func() net.Addr { panic("address") }), func(t *testing.T, admit func() bool) {
+			require.PanicsWithValue(t, "address", func() { admit() })
+		}},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			tt.check(t, func() bool { return peers{net.IP{10, 1, 2, 3}}.admit(ms.conn) })
+		})
+	}
+}
+
 func Test_expectedPeers_addressInTextForm(t *testing.T) {
 	t.Parallel()
 

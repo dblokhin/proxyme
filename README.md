@@ -169,7 +169,12 @@ no harm.
 that is just gone, for example after a reset of the connection, is an ordinary end and is not reported. Any other failure
 has cut the session off, for example a deadline that a connection sets itself or a GSSAPI message that cannot be decoded.
 `onError` gets the first such failure, on whatever side, when the session has ended. If the context or `IdleTimeout` ends
-the session before, `onError` gets only their error.
+the session before, `onError` gets only their error. All calls come after the connections have been closed.
+
+A panic in your code, in a function of `Options`, a method of GSSAPI, a connection, a listener or `onError`, does not end
+the process if you recover from it around `Handle`: it arrives there with its value, in whatever goroutine the code has
+run. By then the connections and the listener of the session have been closed, and `onError` is not called for it.
+If `Handle` does not wait for the function any more, for example after an expired limit, the panic is dropped.
 
 The text of an error may contain the domain name that the client has sent, with any bytes in it. The name
 `x\nFORGED LINE` with a real line break adds a line to your log if you print the error with `%v`. The package does not
