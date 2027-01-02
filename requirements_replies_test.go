@@ -1,7 +1,7 @@
 package proxyme
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +21,9 @@ import (
 // a *net.TCPAddr with an IPv4 or IPv6 address, which has 4 or 16 bytes. Every other address is "unknown".
 // A command fails for lack of an address only if its client cannot do without it.
 // Source of all of them: issue #16. "Owner", "follows" and "chosen by the agents" in the comments refer to it.
+//
+// Each session of this file runs in a bubble of testing/synctest over connections in memory. All tests are meant to be
+// run with -race.
 
 // connectRequests are requests of CONNECT with each type of address.
 var connectRequests = map[string][]byte{
@@ -35,36 +38,30 @@ var connectRequests = map[string][]byte{
 // to its end, and that Handle then returns without a call of onError.
 func expectConnected(t *testing.T, local net.Addr, request, reply []byte) {
 	t.Helper()
-	ls := listenLocal(t)
-	dialed, err := net.Dial("tcp", ls.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
+	remote, proxy := newMemoryConn(t, tcpAddr("10.1.2.3", 80), local)
+	operations := NewMockOperations(gomock.NewController(t))
+	operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(proxy, nil)
+	svc := &SOCKS5{
+		auth:             map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+		connect:          operations.Connect,
+		handshakeTimeout: DefaultHandshakeTimeout,
+		idleTimeout:      DefaultIdleTimeout,
 	}
-	t.Cleanup(func() { _ = dialed.Close() })
-	remote := accept(t, ls).(*net.TCPConn)
 
-	socks5 := newSOCKS5(t, Options{Connect: func(int, []byte, int) (net.Conn, error) {
-		return ending{reportedConn{dialed, local}, dialed.(*net.TCPConn).CloseWrite}, nil
-	}})
-	s := startSession(t, socks5.Handle, clientKinds[0].wrap)
+	s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
 	s.greet()
 	s.send(request...)
-	if got := s.receive(len(reply)); !bytes.Equal(got, reply) {
-		t.Fatalf("the client got the reply % x, want % x", got, reply)
-	}
+	require.Equal(t, reply, s.receive(len(reply)))
 
-	if err := sendAndEnd(s.client.(*net.TCPConn), []byte("ping")); err != nil {
-		t.Fatalf("client write: %v", err)
-	}
+	sent := make(chan error, 2)
+	go func() { sent <- sendAndEnd(s.client.(endingConn), []byte("ping")) }()
 	expectStream(t, remote, []byte("ping"))
-	if err := sendAndEnd(remote, []byte("pong")); err != nil {
-		t.Fatalf("remote write: %v", err)
-	}
+	go func() { sent <- sendAndEnd(remote, []byte("pong")) }()
 	expectStream(t, s.client, []byte("pong")) // a second reply would stand before it
+	require.NoError(t, <-sent)
+	require.NoError(t, <-sent)
 
-	if errs := s.expectReturn(); len(errs) != 0 {
-		t.Errorf("onError got %q, want no call", errs)
-	}
+	require.Empty(t, s.expectReturn(), "onError was called")
 }
 
 // CONNECT over a connection whose local address is unknown succeeds. The client gets exactly one reply, succeeded
@@ -82,10 +79,14 @@ func expectConnected(t *testing.T, local net.Addr, request, reply []byte) {
 // Reason: the reply alone is of no use, and an unknown address is not an error of the session.
 // Source: owner that the session does not fail, relaying follows, onError was chosen by the agents.
 func TestConnect_unknownLocalAddress(t *testing.T) {
+	t.Parallel()
 	for _, local := range unknownAddrs {
 		for name, request := range connectRequests {
 			t.Run(local.name+", request with "+name, func(t *testing.T) {
-				expectConnected(t, local.addr, request, []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					expectConnected(t, local.addr, request, []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				})
 			})
 		}
 	}
@@ -96,47 +97,36 @@ func TestConnect_unknownLocalAddress(t *testing.T) {
 // Reason: clients may use this address.
 // Source: follows.
 func TestConnect_knownLocalAddress(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		local *net.TCPAddr
+	}
 	v6 := net.ParseIP("2001:db8::7")
 
-	tests := []struct {
-		name  string
-		local *net.TCPAddr
+	tests := map[string]struct {
+		args  args
 		reply []byte
 	}{
-		{"IPv4", &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7).To4(), Port: 0x1234},
+		"IPv4": {args{&net.TCPAddr{IP: net.IPv4(192, 0, 2, 7).To4(), Port: 0x1234}},
 			[]byte{5, 0, 0, 1, 192, 0, 2, 7, 0x12, 0x34}},
-		{"IPv4-mapped IPv6", &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7).To16(), Port: 0x1234},
+		"IPv4-mapped IPv6": {args{&net.TCPAddr{IP: net.IPv4(192, 0, 2, 7).To16(), Port: 0x1234}},
 			[]byte{5, 0, 0, 1, 192, 0, 2, 7, 0x12, 0x34}},
-		{"IPv6", &net.TCPAddr{IP: v6, Port: 0x1234},
+		"IPv6": {args{&net.TCPAddr{IP: v6, Port: 0x1234}},
 			append(append([]byte{5, 0, 0, 4}, v6...), 0x12, 0x34)},
-		{"0.0.0.0 with a port", &net.TCPAddr{IP: net.IPv4zero.To4(), Port: 0x1234},
+		"0.0.0.0 with a port": {args{&net.TCPAddr{IP: net.IPv4zero.To4(), Port: 0x1234}},
 			[]byte{5, 0, 0, 1, 0, 0, 0, 0, 0x12, 0x34}},
-		{":: with a port", &net.TCPAddr{IP: net.IPv6zero, Port: 0x1234},
+		":: with a port": {args{&net.TCPAddr{IP: net.IPv6zero, Port: 0x1234}},
 			append(append([]byte{5, 0, 0, 4}, net.IPv6zero...), 0x12, 0x34)},
 	}
-	for _, tt := range tests {
-		for name, request := range connectRequests {
-			t.Run(tt.name+", request with "+name, func(t *testing.T) {
-				expectConnected(t, tt.local, request, tt.reply)
+
+	for name, tt := range tests {
+		for requestName, request := range connectRequests {
+			t.Run(name+", request with "+requestName, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) { expectConnected(t, tt.args.local, request, tt.reply) })
 			})
 		}
-	}
-}
-
-// reportedListener is a peerListener that reports the given address.
-type reportedListener struct {
-	*peerListener
-	addr net.Addr
-}
-
-func (l reportedListener) Addr() net.Addr { return l.addr }
-
-func (l *peerListener) expectClosed(t *testing.T) {
-	t.Helper()
-	select {
-	case <-l.closed:
-	default:
-		t.Error("the BIND listener is still open")
 	}
 }
 
@@ -145,23 +135,44 @@ func (l *peerListener) expectClosed(t *testing.T) {
 // Reason: the first reply tells where the peer has to connect. Without this address nobody can tell it to the peer.
 // Source: chosen by the agents.
 func TestBind_unknownListenerAddress(t *testing.T) {
+	t.Parallel()
+
+	type mockSet struct {
+		operations *MockOperations
+		peers      *peerListener // what is behind the listener
+	}
+	setupMocks := func(t *testing.T, local net.Addr) mockSet {
+		ctrl := gomock.NewController(t)
+		ms, listener := mockSet{NewMockOperations(ctrl), newPeerListener()}, NewMockListener(ctrl)
+		ms.peers.connect(t, tcpAddr("10.1.2.3", 20)) // would be accepted at once
+		ms.operations.EXPECT().Listen().Return(listener, nil)
+		listener.EXPECT().Addr().MinTimes(1).Return(local)
+		listener.EXPECT().Close().MinTimes(1).DoAndReturn(ms.peers.Close)
+		listener.EXPECT().Accept().MaxTimes(1).DoAndReturn(func() (net.Conn, error) {
+			t.Error("BIND waits for a peer")
+			return ms.peers.Accept()
+		})
+		return ms
+	}
+
 	for _, local := range unknownAddrs {
 		t.Run(local.name, func(t *testing.T) {
 			t.Parallel()
-			ls := newPeerListener()
-			ls.connect(t, tcpAddr("10.1.2.3", 20)) // would be accepted at once
-			listen := func() (net.Listener, error) { return reportedListener{ls, local.addr}, nil }
+			synctest.Test(t, func(t *testing.T) {
+				ms := setupMocks(t, local.addr)
+				svc := &SOCKS5{
+					auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect: ms.operations.Connect,
+					listen:  ms.operations.Listen,
+					resolve: ms.operations.Resolve,
+				}
 
-			s := startBind(t, newSOCKS5(t, Options{Listen: listen}), bindToIP(net.IPv4zero.To4()))
-			s.expectReply(sockFailure)
-			s.expectNoFurtherReply()
-			if errs := s.expectReturn(); len(errs) != 1 {
-				t.Errorf("onError got %q, want one error", errs)
-			}
-			ls.expectClosed(t)
-			if len(ls.incoming) != 1 {
-				t.Error("BIND has accepted a peer")
-			}
+				s := startMemoryBind(t, thenClose(svc), clientKinds[0].wrap, bindToIP(net.IPv4zero.To4()))
+				s.expectReply(sockFailure)
+				expectStream(t, s.client, nil)
+				require.Len(t, s.expectReturn(), 1, "calls of onError")
+				require.True(t, isClosed(ms.peers.closed), "the BIND listener is still open")
+			})
 		})
 	}
 }
@@ -171,19 +182,29 @@ func TestBind_unknownListenerAddress(t *testing.T) {
 // Reason: the client has turned the check of the peer off, so this reply is its only way to learn who has connected.
 // Source: chosen by the agents.
 func TestBind_unknownPeerAddress(t *testing.T) {
+	t.Parallel()
+
 	for name, anyIP := range map[string]net.IP{"0.0.0.0": net.IPv4zero.To4(), "::": net.IPv6zero} {
 		for _, from := range unknownAddrs {
 			t.Run(name+", "+from.name, func(t *testing.T) {
-				ls := newPeerListener()
-				s := startBind(t, newSOCKS5(t, Options{Listen: ls.listen}), bindToIP(anyIP))
-				s.expectReply(succeeded)
-				peer := ls.connect(t, from.addr)
-				s.expectReply(sockFailure)
-				expectStream(t, s.client, nil)
-				expectClosed(t, "peer", peer)
-				if errs := s.expectReturn(); len(errs) != 1 {
-					t.Errorf("onError got %q, want one error", errs)
-				}
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					operations, listener := listening(t)
+					svc := &SOCKS5{
+						auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+						connect: operations.Connect,
+						listen:  operations.Listen,
+						resolve: operations.Resolve,
+					}
+
+					s := startMemoryBind(t, svc.Handle, clientKinds[0].wrap, bindToIP(anyIP))
+					s.expectReply(succeeded)
+					peer := listener.dial(t, from.addr)
+					s.expectReply(sockFailure)
+					expectStream(t, s.client, nil)
+					expectDisconnected(t, "peer", peer)
+					require.Len(t, s.expectReturn(), 1, "calls of onError")
+				})
 			})
 		}
 	}
@@ -195,14 +216,14 @@ func TestBind_unknownPeerAddress(t *testing.T) {
 // of Options.Connect.
 
 // expectConnectFails requests a CONNECT and checks the only reply and the only error.
-func expectConnectFails(t *testing.T, socks5 *SOCKS5, request []byte, status commandStatus, reason error) {
+func expectConnectFails(t *testing.T, svc *SOCKS5, request []byte, status commandStatus, reason error) {
 	t.Helper()
-	s := startSession(t, socks5.Handle, clientKinds[0].wrap)
+	s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
 	s.greet()
 	s.send(request...)
 	s.expectReply(status)
+	expectStream(t, s.client, nil)
 	s.expectOneError(reason)
-	s.expectNoFurtherReply()
 }
 
 // CONNECT to a domain name that cannot be resolved gets the reply X'04' (host unreachable), and onError gets an error
@@ -210,33 +231,46 @@ func expectConnectFails(t *testing.T, socks5 *SOCKS5, request []byte, status com
 // fails or gives up by itself, or the name has a form that no host can have.
 // Reason: the client learns that this host cannot be reached and not just that something has failed.
 // Source: issue #19 for a failure of the DNS, the other cases follow: BIND treats every failure alike (issue #8).
+//
+// Where the resolver of the system can show it, the handler comes from New, because New chooses the default connect.
 func TestConnect_unresolvableName(t *testing.T) {
-	t.Run("unknown name", func(t *testing.T) {
-		answerNames(t) // the answer has no address
-		expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain("no-such-host.example"),
-			hostUnreachable, ErrHostUnreachable)
-	})
+	t.Parallel()
 
-	for name, failure := range map[string]error{
-		"resolver fails":              errors.New("no route to the name server"),
-		"resolver gives up by itself": os.ErrDeadlineExceeded,
-	} {
-		t.Run(name, func(t *testing.T) {
-			previous := net.DefaultResolver
-			t.Cleanup(func() { net.DefaultResolver = previous })
-			net.DefaultResolver = &net.Resolver{
-				PreferGo: true,
-				Dial:     func(context.Context, string, string) (net.Conn, error) { return nil, failure },
-			}
-			expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain("some-host.example"),
-				hostUnreachable, ErrHostUnreachable)
-		})
+	type args struct {
+		name     string        // default: one that only this test uses
+		resolver *net.Resolver // default: the one of the system, which does not know the name
+	}
+	fails := func(failure error) *net.Resolver {
+		return &net.Resolver{
+			PreferGo: true,
+			Dial:     func(context.Context, string, string) (net.Conn, error) { return nil, failure },
+		}
+	}
+	tests := map[string]struct {
+		args args
+	}{
+		"unknown name":                {args{}},
+		"name without an address":     {args{resolver: resolverOf(func(string) dnsAnswer { return dnsAnswer{} })}},
+		"resolver fails":              {args{resolver: fails(errors.New("no route to the name server"))}},
+		"resolver gives up by itself": {args{resolver: fails(os.ErrDeadlineExceeded)}},
+		"malformed name no[host":      {args{name: "no[host"}},
+		"malformed name no host":      {args{name: "no host"}},
+		"malformed name no:host":      {args{name: "no:host"}},
 	}
 
-	for _, name := range []string{"no[host", "no host", "no:host"} {
-		t.Run("malformed name "+name, func(t *testing.T) {
-			answerNames(t)
-			expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain(name), hostUnreachable, ErrHostUnreachable)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				svc, err := New(Options{AllowNoAuth: true})
+				require.NoError(t, err)
+				if tt.args.resolver != nil {
+					svc.connect = defaultConnect((&net.Dialer{Resolver: tt.args.resolver}).DialContext)
+				}
+				host := cmp.Or(tt.args.name, ownName(t, "no-such-host.example"))
+
+				expectConnectFails(t, svc, connectToDomain(host), hostUnreachable, ErrHostUnreachable)
+			})
 		})
 	}
 }
@@ -251,23 +285,37 @@ func TestConnect_unresolvableName(t *testing.T) {
 // Reason: the client can tell its user what is wrong or decide whether another attempt makes sense.
 // Source: issue #19 for ETIMEDOUT, its status follows from issue #6. The other replies are as they were before.
 func TestConnect_failureOfSystem(t *testing.T) {
-	for _, tt := range []struct {
+	t.Parallel()
+
+	type args struct {
 		failure error
-		status  commandStatus
-		reason  error
+	}
+	tests := map[string]struct {
+		args   args
+		status commandStatus
+		reason error
 	}{
-		{syscall.ENETUNREACH, networkUnreachable, ErrNetworkUnreachable},
-		{syscall.EHOSTUNREACH, hostUnreachable, ErrHostUnreachable},
-		{syscall.ECONNREFUSED, connectionRefused, ErrConnectionRefused},
-		{syscall.ETIMEDOUT, ttlExpired, ErrTTLExpired},
-		{syscall.EACCES, sockFailure, syscall.EACCES},
-	} {
-		t.Run(tt.failure.Error(), func(t *testing.T) {
-			socks5 := newSOCKS5(t, Options{})
-			socks5.connect = defaultConnect(func(context.Context, string, string) (net.Conn, error) {
-				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", tt.failure)}
+		"network unreachable": {args{syscall.ENETUNREACH}, networkUnreachable, ErrNetworkUnreachable},
+		"host unreachable":    {args{syscall.EHOSTUNREACH}, hostUnreachable, ErrHostUnreachable},
+		"connection refused":  {args{syscall.ECONNREFUSED}, connectionRefused, ErrConnectionRefused},
+		"timed out":           {args{syscall.ETIMEDOUT}, ttlExpired, ErrTTLExpired},
+		"any other error":     {args{syscall.EACCES}, sockFailure, syscall.EACCES},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				svc := &SOCKS5{
+					auth: map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect: defaultConnect(func(context.Context, string, string) (net.Conn, error) {
+						failure := os.NewSyscallError("connect", tt.args.failure)
+						return nil, &net.OpError{Op: "dial", Net: "tcp", Err: failure}
+					}),
+				}
+
+				expectConnectFails(t, svc, commandTo(connect, tcpAddr("192.0.2.1", 80)), tt.status, tt.reason)
 			})
-			expectConnectFails(t, socks5, commandTo(connect, tcpAddr("192.0.2.1", 80)), tt.status, tt.reason)
 		})
 	}
 }

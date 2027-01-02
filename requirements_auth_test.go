@@ -1,13 +1,15 @@
 package proxyme
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
-	"sync"
 	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 // Requirements for the choice of the authentication method: the server decides which of the offered methods is used.
@@ -15,6 +17,8 @@ import (
 // The first one that is enabled in Options and offered by the client is used, and there is no second try with another one.
 //
 // Source of all of them: chosen by the agents in issue #20.
+//
+// Each session runs in a bubble of testing/synctest over connections in memory. All tests are meant to be run with -race.
 
 // loginBy gives for each method the messages of a client that authenticates by it.
 var loginBy = map[authMethod]login{
@@ -45,79 +49,90 @@ func (c choice) common() (res []authMethod) {
 	return res
 }
 
-// choosing is a session of such a client. It records which functions of Options the proxy calls.
-type choosing struct {
-	*session
-	mu    sync.Mutex
-	calls []string
-}
-
-func (s *choosing) record(call string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls = append(s.calls, call)
-}
-
-func (s *choosing) expectCalls(want ...string) {
+// greet sends the greeting and checks that the proxy chooses the method.
+func (c choice) greet(s *session, want authMethod) {
 	s.t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !slices.Equal(s.calls, want) {
-		s.t.Errorf("the proxy has called %q of Options, want %q", s.calls, want)
-	}
-}
-
-// start sends the greeting and checks that the proxy chooses the method. Only the enabled ones of Authenticate and GSSAPI
-// in opts are used.
-func (c choice) start(t *testing.T, opts Options, want authMethod) *choosing {
-	t.Helper()
-	s := &choosing{}
-	used := Options{
-		AllowNoAuth: slices.Contains(c.enabled, typeNoAuth),
-		Connect: func(_ int, addr []byte, port int) (net.Conn, error) {
-			s.record("Connect")
-			return net.DialTCP("tcp", nil, &net.TCPAddr{IP: addr, Port: port})
-		},
-	}
-	if slices.Contains(c.enabled, typeLogin) {
-		used.Authenticate = func(user, pass []byte) error {
-			s.record("Authenticate")
-			return opts.Authenticate(user, pass)
-		}
-	}
-	if slices.Contains(c.enabled, typeGSSAPI) {
-		used.GSSAPI = func() (GSSAPI, error) {
-			s.record("GSSAPI")
-			return opts.GSSAPI()
-		}
-	}
-	socks5, err := New(used)
-	if err != nil {
-		t.Fatalf("new: %v", err)
-	}
-
-	s.session = startSession(t, socks5.Handle, clientKinds[0].wrap)
 	msg := []byte{protoVersion, byte(len(c.offered))}
 	for _, method := range c.offered {
 		msg = append(msg, uint8(method))
 	}
-	s.send(msg...)
-	if got := s.receive(2); !bytes.Equal(got, []byte{protoVersion, uint8(want)}) {
-		t.Fatalf("reply to the greeting: %v, want the method %d", got, want)
-	}
-	return s
+	s.run([]exchange{{msg, []byte{protoVersion, uint8(want)}}})
 }
 
-// expectAccess authenticates the client by the chosen method and checks that its CONNECT works.
-func (s *choosing) expectAccess(method authMethod) {
-	s.t.Helper()
+// choiceMocks are the functions of Options that such a session may use, and the remote server.
+type choiceMocks struct {
+	auth       *MockAuthFunctions
+	operations *MockOperations
+	remote     *memoryConn // nil if Connect must not be called
+}
+
+// handler returns a handler with the enabled methods.
+func (ms choiceMocks) handler(t *testing.T, enabled []authMethod) *SOCKS5 {
+	t.Helper()
+	opts := Options{AllowNoAuth: slices.Contains(enabled, typeNoAuth)}
+	if slices.Contains(enabled, typeLogin) {
+		opts.Authenticate = ms.auth.Authenticate
+	}
+	if slices.Contains(enabled, typeGSSAPI) {
+		opts.GSSAPI = ms.auth.GSSAPI
+	}
+	auth, err := getAuthHandlers(opts)
+	require.NoError(t, err)
+	return &SOCKS5{
+		auth:             auth,
+		connect:          ms.operations.Connect,
+		handshakeTimeout: DefaultHandshakeTimeout,
+		idleTimeout:      DefaultIdleTimeout,
+	}
+}
+
+// expectNoFurtherAuth makes every call of a function that is not expected so far fail the test, see expectNoFurtherCall.
+func expectNoFurtherAuth(t *testing.T, auth *MockAuthFunctions) {
+	t.Helper()
+	auth.EXPECT().Authenticate(gomock.Any(), gomock.Any()).MaxTimes(1).DoAndReturn(func([]byte, []byte) error {
+		t.Error("Authenticate was called, although it must not be")
+		return errors.New("refused by the test")
+	})
+	auth.EXPECT().GSSAPI().MaxTimes(1).DoAndReturn(func() (GSSAPI, error) {
+		t.Error("GSSAPI was called, although it must not be")
+		return nil, errors.New("refused by the test")
+	})
+}
+
+// admits returns the mocks for a client that the method lets in: of the functions that authenticate, only the one of
+// this method is called, and then Connect.
+func admits(t *testing.T, method authMethod) choiceMocks {
+	t.Helper()
+	ms := choiceMocks{auth: NewMockAuthFunctions(gomock.NewController(t))}
+	ms.operations, ms.remote = reaching(t, connect, nil)
+	switch method {
+	case typeLogin:
+		ms.auth.EXPECT().Authenticate(gomock.Any(), gomock.Any()).DoAndReturn(func(user, pass []byte) error {
+			assert.Equal(t, "user:pass", string(user)+":"+string(pass))
+			return nil
+		})
+	case typeGSSAPI:
+		ms.auth.EXPECT().GSSAPI().Return(maskGSSAPI{}, nil)
+	}
+	expectNoFurtherAuth(t, ms.auth)
+	return ms
+}
+
+// expectAccess checks that the proxy chooses the method and that after the login CONNECT works.
+func (c choice) expectAccess(t *testing.T, method authMethod) {
+	t.Helper()
+	ms := admits(t, method)
+	svc := ms.handler(t, c.enabled)
+
+	s := startMemorySession(t, svc.Handle, clientKinds[0].wrap)
+	c.greet(s, method)
 	s.run(loginBy[method].exchanges[1:]) // without the greeting
 	if loginBy[method].gss {
 		s.client = &gssClient{Conn: s.client}
 	}
-	remote := s.relay(connect)
-	expectRelayed(s.t, s.client, remote)
-	expectRelayed(s.t, remote, s.client)
+	s.reach(connect)
+	expectRelayed(t, s.client, ms.remote)
+	expectRelayed(t, ms.remote, s.client)
 }
 
 // If the client offers several enabled methods, the reply names the first of them in the order of the server, and the
@@ -127,6 +142,7 @@ func (s *choosing) expectAccess(method authMethod) {
 // Reason: the operator of the server decides about access, not the client. Many clients name no authentication first,
 // even if they have credentials.
 func TestAuthChoice_serverDecides(t *testing.T) {
+	t.Parallel()
 	const unknown1, unknown2 authMethod = 3, 0x80
 
 	offers := [][]authMethod{
@@ -136,11 +152,6 @@ func TestAuthChoice_serverDecides(t *testing.T) {
 		{unknown2, 0, unknown1, 2}, {0, unknown1, 2, 1, unknown2}, {2, unknown2, unknown1, 1}, // unknown
 		append(slices.Repeat([]authMethod{0}, 254), 2), // the longest list
 		append(slices.Repeat([]authMethod{2}, 254), 1),
-	}
-	calls := map[authMethod][]string{
-		typeNoAuth: {"Connect"},
-		typeLogin:  {"Authenticate", "Connect"},
-		typeGSSAPI: {"GSSAPI", "Connect"},
 	}
 
 	for _, enabled := range [][]authMethod{{0, 1}, {0, 2}, {1, 2}, {0, 1, 2}} {
@@ -152,9 +163,7 @@ func TestAuthChoice_serverDecides(t *testing.T) {
 			}
 			t.Run(c.String(), func(t *testing.T) {
 				t.Parallel()
-				s := c.start(t, loginOptions(), common[0])
-				s.expectAccess(common[0])
-				s.expectCalls(calls[common[0]]...)
+				synctest.Test(t, func(t *testing.T) { c.expectAccess(t, common[0]) })
 			})
 		}
 	}
@@ -165,6 +174,8 @@ func TestAuthChoice_serverDecides(t *testing.T) {
 // GSSAPI is called.
 // Reason: the order only chooses among the offered methods, it does not turn AllowNoAuth off.
 func TestAuthChoice_onlyNoAuthOffered(t *testing.T) {
+	t.Parallel()
+
 	for _, c := range []choice{
 		{enabled: []authMethod{0, 2}, offered: []authMethod{0}},
 		{enabled: []authMethod{0, 1}, offered: []authMethod{0}},
@@ -176,9 +187,7 @@ func TestAuthChoice_onlyNoAuthOffered(t *testing.T) {
 	} {
 		t.Run(c.String(), func(t *testing.T) {
 			t.Parallel()
-			s := c.start(t, loginOptions(), typeNoAuth)
-			s.expectAccess(typeNoAuth)
-			s.expectCalls("Connect")
+			synctest.Test(t, func(t *testing.T) { c.expectAccess(t, typeNoAuth) })
 		})
 	}
 }
@@ -190,21 +199,15 @@ func TestAuthChoice_onlyNoAuthOffered(t *testing.T) {
 // and is not let in without authentication.
 // Reason: with a second try the order would have no effect. RFC 1928 and RFC 1929 know none.
 func TestAuthChoice_refusalIsFinal(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		method  authMethod
+		refused []exchange // what the client sends after the greeting and the refusal that it gets
+		choices []choice
+	}
 	errRefused := errors.New("refused by the test")
 	token := gssMessage(gssAuthentication, []byte("token"))
-
-	refuse := Options{
-		Authenticate: func([]byte, []byte) error { return errRefused },
-		GSSAPI: func() (GSSAPI, error) {
-			return &scriptedGSSAPI{answers: []contextAnswer{{err: errRefused}}}, nil
-		},
-	}
-	// Without an implementation of GSSAPI the client gets no refusal of its own.
-	refuseAtOnce := Options{
-		Authenticate: refuse.Authenticate,
-		GSSAPI:       func() (GSSAPI, error) { return nil, errRefused },
-	}
-
 	gssChoices := []choice{
 		{enabled: []authMethod{0, 1}, offered: []authMethod{0, 1}},
 		{enabled: []authMethod{1, 2}, offered: []authMethod{1, 2}},
@@ -212,36 +215,59 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 		{enabled: []authMethod{0, 1, 2}, offered: []authMethod{1, 2, 0}},
 	}
 
-	tests := []struct {
-		name    string
-		opts    Options
-		method  authMethod
-		call    string
-		refused []exchange
-		choices []choice
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) choiceMocks
 	}{
-		{"wrong password", refuse, typeLogin, "Authenticate",
-			[]exchange{{credentials("user", "wrong"), []byte{1, 0xff}}},
-			[]choice{
+		"wrong password": {
+			args: args{typeLogin, []exchange{{credentials("user", "wrong"), []byte{1, 0xff}}}, []choice{
 				{enabled: []authMethod{0, 2}, offered: []authMethod{0, 2}},
 				{enabled: []authMethod{0, 2}, offered: []authMethod{2, 0}},
 				{enabled: []authMethod{0, 1, 2}, offered: []authMethod{0, 2}},
 			}},
-		{"GSSAPI refuses the token", refuse, typeGSSAPI, "GSSAPI",
-			[]exchange{{token, []byte{1, 0xff}}}, gssChoices},
-		{"GSSAPI is not available", refuseAtOnce, typeGSSAPI, "GSSAPI", nil, gssChoices},
+			setupMocks: func(t *testing.T) choiceMocks {
+				ms := choiceMocks{auth: NewMockAuthFunctions(gomock.NewController(t)), operations: uncalled(t)}
+				ms.auth.EXPECT().Authenticate(gomock.Any(), gomock.Any()).Return(errRefused)
+				return ms
+			},
+		},
+		"GSSAPI refuses the token": {
+			args: args{typeGSSAPI, []exchange{{token, []byte{1, 0xff}}}, gssChoices},
+			setupMocks: func(t *testing.T) choiceMocks {
+				ctrl := gomock.NewController(t)
+				ms, gssapi := choiceMocks{auth: NewMockAuthFunctions(ctrl), operations: uncalled(t)}, NewMockGSSAPI(ctrl)
+				ms.auth.EXPECT().GSSAPI().Return(gssapi, nil)
+				gssapi.EXPECT().AcceptContext(gomock.Any()).Return(false, nil, errRefused)
+				return ms
+			},
+		},
+		// Without an implementation of GSSAPI the client gets no refusal of its own.
+		"GSSAPI is not available": {
+			args: args{typeGSSAPI, nil, gssChoices},
+			setupMocks: func(t *testing.T) choiceMocks {
+				ms := choiceMocks{auth: NewMockAuthFunctions(gomock.NewController(t)), operations: uncalled(t)}
+				ms.auth.EXPECT().GSSAPI().Return(nil, errRefused)
+				return ms
+			},
+		},
 	}
-	for _, tt := range tests {
-		for _, c := range tt.choices {
-			t.Run(tt.name+", "+c.String(), func(t *testing.T) {
-				t.Parallel()
-				s := c.start(t, tt.opts, tt.method)
-				s.run(tt.refused)
-				s.send(commandTo(connect, localPeer)...) // insists, in case the session goes on
 
-				s.expectOneError(errRefused)
-				s.expectNoFurtherReply()
-				s.expectCalls(tt.call)
+	for name, tt := range tests {
+		for _, c := range tt.args.choices {
+			t.Run(name+", "+c.String(), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					ms := tt.setupMocks(t)
+					expectNoFurtherAuth(t, ms.auth)
+					svc := ms.handler(t, c.enabled)
+
+					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
+					c.greet(s, tt.args.method)
+					s.run(tt.args.refused)
+					// The client insists, in case the session goes on.
+					require.Empty(t, s.sendRest(commandTo(connect, localPeer)), "the client got more than the refusal")
+					s.expectOneError(errRefused)
+				})
 			})
 		}
 	}
