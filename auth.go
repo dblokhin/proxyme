@@ -113,14 +113,10 @@ func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 func (a gssapiAuth) authenticate(gssapi GSSAPI, conn io.ReadWriteCloser) error {
 	var msg gssapiMessage
 
-	// authenticate stage
-	for {
-		// If gss_accept_sec_context is not completed, the server
-		// should return the generated output_token to the client, and
-		// subsequently pass the resulting client supplied token to another call
-		// to gss_accept_sec_context.
-
-		// 1. receive client initial token
+	// authenticate stage: one round for each token of the client until the context is complete.
+	// The limit for the whole handshake also ends rounds that never complete.
+	for complete := false; !complete; {
+		// 1. receive client token
 		if _, err := msg.ReadFrom(conn); err != nil {
 			return fmt.Errorf("sock read: %w", err)
 		}
@@ -130,8 +126,8 @@ func (a gssapiAuth) authenticate(gssapi GSSAPI, conn io.ReadWriteCloser) error {
 		}
 
 		// 2. gss accept context
-		complete, token, err := gssapi.AcceptContext(msg.token)
-		if err != nil {
+		var err error
+		if complete, msg.token, err = gssapi.AcceptContext(msg.token); err != nil {
 			// refuse the client's connection for any reason (GSS-API
 			// authentication failure or otherwise)
 			refuseMsg := []uint8{1, 0xff}
@@ -140,20 +136,10 @@ func (a gssapiAuth) authenticate(gssapi GSSAPI, conn io.ReadWriteCloser) error {
 			return fmt.Errorf("accept client context: %w", err)
 		}
 
-		// 3. reply
-		msg.token = token
+		// 3. reply, with a token of zero length if there is none. It is only what the client gets
+		// and says nothing about the state of the context: an unfinished one may have no token, too.
 		if _, err := msg.WriteTo(conn); err != nil {
 			return fmt.Errorf("sock write: %w", err)
-		}
-
-		// If gss_accept_sec_context returns GSS_S_COMPLETE, then, if an
-		// output_token is returned, the server should return it to the client.
-		//
-		// If no token is returned, a zero length token should be sent by the
-		// server to signal to the client that it is ready to receive the
-		// client's request.
-		if complete || len(msg.token) == 0 {
-			break
 		}
 	}
 
