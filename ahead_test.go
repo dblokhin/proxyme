@@ -95,6 +95,39 @@ func TestReadAhead(t *testing.T) {
 	}
 }
 
+// Everybody who asks for the stream gets the panic of the Read ahead, and a panic of onLeft stays in its goroutine.
+func TestReadAhead_panic(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		ask func(ahead *aheadReader)
+	}{
+		"Read":    {func(ahead *aheadReader) { _, _ = ahead.Read(make([]byte, 1)) }},
+		"WriteTo": {func(ahead *aheadReader) { _, _ = ahead.WriteTo(io.Discard) }},
+		"left":    {func(ahead *aheadReader) { _ = ahead.left() }},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				src := NewMockConn(gomock.NewController(t))
+				src.EXPECT().Read(gomock.Any()).DoAndReturn(func([]byte) (int, error) { panic("read") })
+				calls := 0
+
+				ahead := readAhead(src, func() {
+					calls++
+					panic("onLeft")
+				})
+				synctest.Wait()
+
+				require.PanicsWithValue(t, "read", func() { tt.ask(ahead) })
+				require.Equal(t, 1, calls, "calls of onLeft")
+			})
+		})
+	}
+}
+
 // If left waited for the source, every goroutine of the bubble would be blocked, and this ends the test.
 func TestReadAhead_leftDoesNotWait(t *testing.T) {
 	t.Parallel()

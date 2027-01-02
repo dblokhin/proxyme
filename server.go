@@ -224,6 +224,10 @@ type Options struct {
 	// held by the proxy until then. After such data the proxy does not notice that the client leaves, and the wait
 	// ends at the latest with BindTimeout.
 	//
+	// Close of the listener has to wake a waiting Accept, as Close of net.Listener does. If it panics without doing so,
+	// the panic reaches the caller of Handle only when BindTimeout expires or the context of HandleContext ends,
+	// and never if there is neither.
+	//
 	// What Connect says about CloseWrite also holds for the connections that the listener accepts. What it says about
 	// an unknown address does not: BIND exists to tell the client the addresses of the listener and of the peer,
 	// so without one of them it fails with X'01' (general failure) in the reply that would name it.
@@ -349,8 +353,16 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 // Handle initiates and processes the SOCKS5 protocol over the given connection and closes it: when Handle returns,
 // conn is closed, whatever has ended the session. A client that is refused gets the whole reply before.
 // Handle calls Close of conn exactly once and does not report its error. The caller may close conn again after
-// the return, this disturbs nothing. If a function of Options or onError panics, conn is closed, too, and the panic
-// goes on to the caller.
+// the return, this disturbs nothing.
+//
+// A panic in code of the package user reaches the caller of Handle with its value, in whatever goroutine the code has
+// run: in the functions of Options, the methods of GSSAPI, conn, the connections of Options.Connect and the listener,
+// the listener itself and onError. Such a panic ends the session. Before the panic goes on, conn, the remote connection
+// and the listener are closed by one call of Close each, as far as the session has them, also if one of these calls
+// panics. onError is not called for such a session, unless the panic is its own. Of several panics the caller gets one.
+// A panic in an operation that Handle does not wait for any more, because the session has ended or a time limit has
+// expired, is dropped: no caller is left who could recover from it. This includes Close of a connection or a listener
+// that arrives too late.
 //
 // This function manages all stages of the SOCKS5 protocol, including:
 //   - Initial handshake and authentication (if required).
@@ -403,6 +415,7 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
+//	         It is called after the session has ended and its connections have been closed.
 //	         The text of the error may contain the domain name that the client has sent, with any bytes in it,
 //	         also a line break that forges a line of the log. Whoever writes the log has to escape it,
 //	         for example by the verb %q.
@@ -425,26 +438,27 @@ func (s SOCKS5) Handle(conn io.ReadWriteCloser, onError func(error)) {
 // conn does not need to support deadlines, but its Close must unblock a running Read and Write,
 // as Close of net.Conn does.
 func (s SOCKS5) HandleContext(ctx context.Context, conn io.ReadWriteCloser, onError func(error)) {
-	report := func(err error) {
-		if err != nil && onError != nil {
-			onError(err)
-		}
+	// A panic passes this by: its session has nothing to report.
+	errs := run(&state{opts: s, ctx: ctx, conn: conn})
+	if onError == nil {
+		return
 	}
-
-	// the last error is reported after the connection has been closed
-	report(run(&state{opts: s, ctx: ctx, conn: conn}, report))
+	for _, err := range errs {
+		onError(err)
+	}
 }
 
 // run carries the session from its first message to its end and closes the client connection, also if a function of
-// the package user panics. It reports the errors on the way and returns the one that has ended the session.
-func run(state *state, report func(error)) error {
+// the package user panics. It returns the errors on the way in their order, the last one may have ended the session.
+func run(state *state) (errs []error) {
 	defer state.conn.Close() // nolint // the connection itself, authentication replaces state.conn
 
-	next, err := negotiate(state)
-	for next != nil {
-		report(err)
-		next, err = next(state)
+	for next := transition(negotiate); next != nil; {
+		var err error
+		if next, err = next(state); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	return err
+	return errs
 }

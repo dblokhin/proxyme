@@ -422,11 +422,24 @@ func (p peers) include(addr net.Addr) bool {
 func (p peers) accept(ls net.Listener) (net.Conn, error) {
 	for {
 		conn, err := ls.Accept()
-		if err != nil || p.include(conn.RemoteAddr()) {
-			return conn, err
+		if err != nil {
+			return nil, err
 		}
-		_ = conn.Close()
+		if p.admit(conn) {
+			return conn, nil
+		}
 	}
+}
+
+// admit tells whether conn comes from one of the peers. If not, or if its address panics, conn is closed.
+func (p peers) admit(conn net.Conn) (admitted bool) {
+	defer func() {
+		if !admitted {
+			_ = conn.Close()
+		}
+	}()
+
+	return p.include(conn.RemoteAddr())
 }
 
 // defaultBind listens until the expected peer is there. The listener is open only as long as somebody can use it.
@@ -440,6 +453,7 @@ func defaultBind(state *state) (transition, error) {
 	if err != nil {
 		return reject(state, sockFailure, fmt.Errorf("listen: %w", err))
 	}
+	// A panic of the first call is repeated by every further one, so the deferred call passes it on from wherever it was.
 	closeListener := sync.OnceFunc(func() { _ = ls.Close() })
 	defer closeListener()
 
@@ -453,8 +467,8 @@ func defaultBind(state *state) (transition, error) {
 		return nil, err
 	}
 
-	// The direction from the client begins here, its data waits for the peer. A client that leaves
-	// closes the listener, and this ends accept.
+	// The direction from the client begins here, its data waits for the peer. A client that leaves, or whose connection
+	// panics, closes the listener, and this ends accept.
 	stream := readAhead(state.conn, closeListener)
 	state.stream = stream
 
@@ -469,26 +483,25 @@ func defaultBind(state *state) (transition, error) {
 		return reject(state, sockFailure, fmt.Errorf("listen accept: %w", err))
 	}
 
-	return servePeer(peer), nil
+	defer peer.Close() // nolint
+	closeListener()
+
+	return servePeer(state, peer)
 }
 
-// servePeer connects the client with the peer that BIND has accepted.
-func servePeer(peer net.Conn) transition {
-	return func(state *state) (transition, error) {
-		defer peer.Close() // nolint
-
-		reply, err := successReply(peer.RemoteAddr())
-		if err != nil {
-			return reject(state, sockFailure, fmt.Errorf("remote bnd address: %w", err))
-		}
-
-		// send second reply (on connect)
-		if err := sendReply(state, reply); err != nil {
-			return nil, err
-		}
-
-		return nil, link(state, peer)
+// servePeer connects the client with the peer that BIND has accepted. The caller closes the peer.
+func servePeer(state *state, peer net.Conn) (transition, error) {
+	reply, err := successReply(peer.RemoteAddr())
+	if err != nil {
+		return reject(state, sockFailure, fmt.Errorf("remote bnd address: %w", err))
 	}
+
+	// send second reply (on connect)
+	if err := sendReply(state, reply); err != nil {
+		return nil, err
+	}
+
+	return nil, link(state, peer)
 }
 
 // dialFunc establishes a connection as net.Dialer.DialContext does.
@@ -551,15 +564,16 @@ const afterFailure = 30 * time.Second
 
 // event is what a direction of the relaying tells its session.
 type event struct {
-	err   error // what has failed, nil if nothing has
-	ended bool  // the direction has ended; together with an err the session cannot go on
+	outcome      // what has failed, empty if nothing has
+	ended   bool // the direction has ended; together with an error the session cannot go on
 }
 
 // link relays data between the client and the remote server until the data has ended in both directions.
 // A side whose connection has failed has nothing more to send, and what is sent to it is dropped. Without the client
 // this ends the session at once. Without the server the client still gets the rest of the answer, and the session has
 // a limit. The caller closes both connections. The error is the first failure, on whatever side, that is more than
-// an ordinary end, or the reason why await has given up.
+// an ordinary end, or the reason why await has given up. A panic of a direction ends the session, too, and link repeats
+// it, whatever has failed before.
 func link(state *state, remote io.ReadWriter) error {
 	idle := newLimit("idle", state.opts.idleTimeout)
 
@@ -567,9 +581,10 @@ func link(state *state, remote io.ReadWriter) error {
 		// One channel keeps the order. Each direction has room for all its events: one failure of the server at most
 		// and the end. So none is left behind when the session ends.
 		events := make(chan event, 4)
-		serverFailed := func(err error) { events <- event{err: err} }
-		go func() { events <- event{upload(remote, state.stream, idle, serverFailed), true} }()
-		go func() { events <- event{download(state.conn, remote, idle, serverFailed), true} }()
+		serverFailed := func(err error) { events <- event{outcome: outcome{err: err}} }
+		ended := func(res outcome) { events <- event{res, true} }
+		start(func() error { return upload(remote, state.stream, idle, serverFailed) }, ended)
+		start(func() error { return download(state.conn, remote, idle, serverFailed) }, ended)
 
 		var (
 			cause   error
@@ -578,11 +593,12 @@ func link(state *state, remote io.ReadWriter) error {
 		for running := 2; running > 0; {
 			select {
 			case e := <-events:
-				if cause == nil && !ordinary(e.err) {
-					cause = e.err
+				err := e.result()
+				if cause == nil && !ordinary(err) {
+					cause = err
 				}
 				switch {
-				case e.ended && e.err != nil:
+				case e.ended && err != nil:
 					return struct{}{}, cause
 				case e.ended:
 					running--

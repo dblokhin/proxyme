@@ -77,6 +77,37 @@ func Test_await_closesLateResult(t *testing.T) {
 	})
 }
 
+// Nobody could recover from a panic that comes so late, it would end the process. So would it end this test.
+func Test_await_dropsLatePanic(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		late func(t *testing.T) (net.Conn, error) // the end of the operation that await has left behind
+	}{
+		"operation": {func(*testing.T) (net.Conn, error) { panic("late") }},
+		"Close of its result": {func(t *testing.T) (net.Conn, error) {
+			conn := NewMockTCPConn(gomock.NewController(t))
+			conn.EXPECT().Close().DoAndReturn(func() error { panic("late") })
+			return conn, nil
+		}},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				_, err := await(&state{}, newLimit("test", time.Hour), func() (net.Conn, error) {
+					time.Sleep(2 * time.Hour) // passes time on the fake clock
+					return tt.late(t)
+				})
+				require.ErrorIs(t, err, errExpired)
+				time.Sleep(2 * time.Hour)
+				synctest.Wait()
+			})
+		})
+	}
+}
+
 func Test_limit_extend(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
