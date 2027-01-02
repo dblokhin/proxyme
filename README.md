@@ -23,6 +23,8 @@ with the exception of the UDP ASSOCIATE command, which may be implemented in the
     - Username/Password authentication (rfc1929);
     - GSSAPI SOCKS5 protocol flow (rfc1961);
 - Custom BIND command (bind callback).
+- **Time limits**: handshake, connect, BIND and idle sessions are limited by default.
+- **Context support**: a session can be stopped at any moment.
 
 ## Getting Started
 ### Golang package usage
@@ -40,6 +42,23 @@ func main() {
 		socks5.Handle(conn, nil) 	// run socks5 over client connection
 	}
 }
+```
+
+### Time limits and stopping
+Every phase of a session is limited. Zero means the default value, a negative value turns the limit off.
+
+| `Options` field    | Limits                                                                     | Default    |
+|--------------------|----------------------------------------------------------------------------|------------|
+| `HandshakeTimeout` | greeting, authentication and command together; accepting each reply to it  | 30 seconds |
+| `ConnectTimeout`   | connecting to the remote server, unless `Connect` is specified             | 30 seconds |
+| `BindTimeout`      | waiting for the incoming connection of BIND                                | 2 minutes  |
+| `IdleTimeout`      | relaying while no data passes in either direction                          | 1 hour     |
+
+An expired limit is reported to `onError` by an error that matches `os.ErrDeadlineExceeded`.
+
+`HandleContext` works as `Handle` and also closes the connections of the session and returns when its context ends:
+```go
+socks5.HandleContext(ctx, conn, onError)
 ```
 
 ### Binary Usage: SOCKS5 server proxyme

@@ -1,13 +1,14 @@
 package proxyme
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 var (
@@ -69,14 +70,24 @@ const (
 
 // SOCKS5 implements SOCKS5 protocol.
 type SOCKS5 struct {
-	auth    map[authMethod]authHandler
-	listen  func() (net.Listener, error) // listen for BIND command
-	connect func(addressType int, addr []byte, port int) (net.Conn, error)
+	auth   map[authMethod]authHandler
+	listen func() (net.Listener, error) // listen for BIND command
+
+	// connect establishes the connection for CONNECT command. The end of ctx interrupts the default one,
+	// a custom one (Options.Connect) knows nothing about ctx.
+	connect func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error)
+
+	// Time limits. New applies the defaults, so here zero and negative values mean no limit.
+	handshakeTimeout time.Duration
+	connectTimeout   time.Duration // limits connect; no limit if Options.Connect is specified
+	bindTimeout      time.Duration
+	idleTimeout      time.Duration
 }
 
 // state is state through the SOCKS5 protocol negotiations.
 type state struct {
-	opts SOCKS5 // protocol options
+	opts SOCKS5          // protocol options
+	ctx  context.Context // stops the session when it ends, nil never ends
 
 	conn    io.ReadWriteCloser // client connection
 	methods []authMethod       // proposed authenticate methods by client
@@ -86,6 +97,19 @@ type state struct {
 }
 
 type transition func(*state) (transition, error)
+
+// negotiate runs the protocol until the command of the client is received. One time limit covers all of it.
+func negotiate(state *state) (transition, error) {
+	limit := newLimit("handshake", state.opts.handshakeTimeout)
+
+	return await(state, limit, func() (transition, error) {
+		next, err := initial(state)
+		for next != nil && state.command.version != protoVersion { // the command is not received yet
+			next, err = next(state)
+		}
+		return next, err
+	})
+}
 
 // initial starts protocol negotiation
 func initial(state *state) (transition, error) {
@@ -196,25 +220,32 @@ func runConnect(state *state) (transition, error) {
 	addr := state.command.addr
 	port := int(state.command.port)
 
-	conn, err := state.opts.connect(addrType, addr, port)
+	// unlike the context of the session, this one has no deadline of its own:
+	// it ends only after await has given up, so the dial never reports the end by itself
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	conn, err := await(state, newLimit("connect", state.opts.connectTimeout), func() (net.Conn, error) {
+		return state.opts.connect(ctx, addrType, addr, port)
+	})
 	if err != nil {
+		status := sockFailure
 		switch {
 		case errors.Is(err, ErrNotAllowed):
-			state.status = notAllowed
+			status = notAllowed
 		case errors.Is(err, ErrHostUnreachable):
-			state.status = hostUnreachable
+			status = hostUnreachable
 		case errors.Is(err, ErrConnectionRefused):
-			state.status = connectionRefused
+			status = connectionRefused
 		case errors.Is(err, ErrNetworkUnreachable):
-			state.status = networkUnreachable
+			status = networkUnreachable
 		case errors.Is(err, ErrTTLExpired):
-			state.status = ttlExpired
-		default:
-			state.status = sockFailure
+			status = ttlExpired
 		}
 
-		return failCommand, err
+		return reject(state, status, err)
 	}
+	defer conn.Close() // nolint
 
 	bndAddrType, bndAddr, bndPort, err := parseAddress(conn.LocalAddr())
 	if err != nil {
@@ -229,13 +260,37 @@ func runConnect(state *state) (transition, error) {
 		port:        uint16(bndPort), // nolint
 	}
 
-	if _, err := reply.WriteTo(state.conn); err != nil {
-		return nil, fmt.Errorf("sock write: %w", err)
+	if err := sendReply(state, reply); err != nil {
+		return nil, err
 	}
 
-	link(conn, state.conn)
+	return nil, link(state, conn)
+}
 
-	return nil, nil
+// reject ends the command that has failed with err. The client gets a reply with the given status,
+// or ttlExpired if a time limit has expired, or no reply if the session is stopped.
+func reject(state *state, status commandStatus, err error) (transition, error) {
+	if errors.Is(err, errStopped) {
+		return nil, err
+	}
+
+	state.status = status
+	if errors.Is(err, errExpired) {
+		state.status = ttlExpired
+	}
+
+	return failCommand, err
+}
+
+// sendReply sends a reply to the command.
+func sendReply(state *state, reply commandReply) error {
+	_, err := await(state, newLimit("reply", state.opts.handshakeTimeout), func() (int64, error) {
+		return reply.WriteTo(state.conn)
+	})
+	if err != nil {
+		return fmt.Errorf("sock write: %w", err)
+	}
+	return nil
 }
 
 func failCommand(state *state) (transition, error) {
@@ -247,8 +302,8 @@ func failCommand(state *state) (transition, error) {
 		port:        state.command.port,
 	}
 
-	if _, err := reply.WriteTo(state.conn); err != nil {
-		return nil, fmt.Errorf("sock write: %w", err)
+	if err := sendReply(state, reply); err != nil {
+		return nil, err
 	}
 
 	// When a reply (REP value other than X'00') indicates a failure, the
@@ -271,10 +326,9 @@ func parseAddress(addr net.Addr) (addressType, net.IP, int, error) {
 }
 
 func defaultBind(state *state) (transition, error) {
-	ls, err := state.opts.listen()
+	ls, err := await(state, nil, state.opts.listen)
 	if err != nil {
-		state.status = sockFailure
-		return failCommand, fmt.Errorf("listen: %w", err)
+		return reject(state, sockFailure, fmt.Errorf("listen: %w", err))
 	}
 	defer ls.Close() // nolint
 
@@ -293,16 +347,16 @@ func defaultBind(state *state) (transition, error) {
 		port:        uint16(bndPort), // nolint
 	}
 
-	if _, err := reply.WriteTo(state.conn); err != nil {
-		return nil, fmt.Errorf("sock write: %w", err)
+	if err := sendReply(state, reply); err != nil {
+		return nil, err
 	}
 
 	// accept connection
-	conn, err := ls.Accept()
+	conn, err := await(state, newLimit("bind", state.opts.bindTimeout), ls.Accept)
 	if err != nil {
-		state.status = sockFailure
-		return failCommand, fmt.Errorf("listen accept: %w", err)
+		return reject(state, sockFailure, fmt.Errorf("listen accept: %w", err))
 	}
+	defer conn.Close() // nolint
 
 	// parse remote addr
 	bndAddrType, bndIP, bndPort, err = parseAddress(conn.RemoteAddr())
@@ -316,20 +370,19 @@ func defaultBind(state *state) (transition, error) {
 	reply.addr = bndIP
 	reply.port = uint16(bndPort) // nolint
 
-	if _, err := reply.WriteTo(state.conn); err != nil {
-		return nil, fmt.Errorf("sock write: %w", err)
+	if err := sendReply(state, reply); err != nil {
+		return nil, err
 	}
 
-	link(conn, state.conn)
-
-	return nil, nil
+	return nil, link(state, conn)
 }
 
-func defaultConnect(addressType int, addr []byte, port int) (net.Conn, error) {
+func defaultConnect(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
 	// make connection string for net.Dial
 	address := buildDialAddress(addressType, addr, port)
 
-	conn, err := net.Dial("tcp", address)
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		if errors.Is(err, syscall.EHOSTUNREACH) {
 			return conn, fmt.Errorf("%w: %v", ErrHostUnreachable, err)
@@ -339,9 +392,6 @@ func defaultConnect(addressType int, addr []byte, port int) (net.Conn, error) {
 		}
 		if errors.Is(err, syscall.ENETUNREACH) {
 			return conn, fmt.Errorf("%w: %v", ErrNetworkUnreachable, err)
-		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			return conn, fmt.Errorf("%w: %v", ErrTTLExpired, err)
 		}
 		return conn, err
 	}
@@ -361,13 +411,36 @@ func buildDialAddress(addressType int, addr []byte, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// nolint
-func link(dst, src io.ReadWriteCloser) {
-	go func() {
-		_, _ = io.Copy(dst, src)
-		_ = dst.Close()
-	}()
+// link relays data between the client and the remote server until one of them closes its connection.
+// The caller closes the remote connection.
+func link(state *state, remote io.ReadWriter) error {
+	var client io.ReadWriter = state.conn
 
-	_, _ = io.Copy(src, dst)
-	_ = src.Close()
+	// Counting bytes costs the zero-copy path of io.Copy between TCP connections. Its progress could be seen only
+	// by interrupting it with read deadlines, which would replace the ones that the package user has set.
+	idle := newLimit("idle", state.opts.idleTimeout)
+	if idle != nil {
+		client, remote = activity{client, idle}, activity{remote, idle}
+	}
+
+	_, err := await(state, idle, func() (int64, error) {
+		ended := make(chan struct{}, 2)
+		relay := func(dst io.Writer, src io.Reader) {
+			_, _ = io.Copy(dst, src)
+			ended <- struct{}{}
+		}
+
+		go relay(remote, client)
+		go relay(client, remote)
+		<-ended
+
+		return 0, nil
+	})
+	if err != nil {
+		return fmt.Errorf("relay: %w", err)
+	}
+
+	_ = state.conn.Close()
+
+	return nil
 }
