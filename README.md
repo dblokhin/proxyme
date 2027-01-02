@@ -28,6 +28,7 @@ with the exception of the UDP ASSOCIATE command, which may be implemented in the
 - Custom BIND command (bind callback).
 - **Time limits**: handshake, connect, BIND and idle sessions are limited by default.
 - **Context support**: a session can be stopped at any moment.
+- **Half-close**: one side can finish sending and still receive the rest of the answer.
 
 ## Getting Started
 ### Golang package usage
@@ -62,6 +63,18 @@ An expired limit is reported to `onError` by an error that matches `os.ErrDeadli
 `HandleContext` works as `Handle` and also closes the connections of the session and returns when its context ends:
 ```go
 socks5.HandleContext(ctx, conn, onError)
+```
+
+### Finishing in one direction
+A client or a server that has finished sending (TCP half-close) still gets everything that the other side sends.
+The proxy passes the end of one direction on by the method `CloseWrite() error` of the connection, as `*net.TCPConn`
+has it. If a connection given to `Handle`, returned by `Connect` or accepted by the listener of `Listen` hides this
+method, for example in a struct that embeds `net.Conn`, the session ends at this moment, and data that is still on the
+way in the other direction is lost. Add the method to such a wrapper:
+```go
+func (c wrapper) CloseWrite() error {
+	return c.tcp.CloseWrite()
+}
 ```
 
 ### Binary Usage: SOCKS5 server proxyme

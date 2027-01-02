@@ -108,6 +108,11 @@ type Options struct {
 	// If the context of HandleContext ends while Connect is running, the session does not wait
 	// for it, and a connection that it returns later is closed.
 	//
+	// When the client has finished sending, the connection is ended in this direction by its method
+	// CloseWrite() error, as *net.TCPConn has it. If it has no such method, for example in a struct
+	// that embeds net.Conn, or the method returns an error, the connection is closed instead, and the client
+	// loses what the server has not sent yet.
+	//
 	// Connect SHOULD return one the following errors: ErrNotAllowed, ErrHostUnreachable, ErrNetworkUnreachable,
 	// ErrConnectionRefused, ErrTTLExpired. According to this errors Server responds corresponding reply status:
 	//  o  X'00' succeeded  <- Connect returns no errors
@@ -136,6 +141,8 @@ type Options struct {
 	// A domain name stands for all its addresses. It is resolved before Listen is called, by the resolver
 	// of the system, also if Connect is specified. If it has no address, the client gets
 	// the reply X'04' (host unreachable).
+	//
+	// What Connect says about CloseWrite also holds for the connections that the listener accepts.
 	// OPTIONAL.
 	Listen func() (net.Listener, error)
 
@@ -161,8 +168,14 @@ type Options struct {
 	// IdleTimeout limits how long a session may relay no byte in either direction. Bytes in one
 	// direction are enough to keep the session. Data is relayed in portions of up to 32 KB, and a portion
 	// that the receiving side is slow to accept counts when all of it is accepted.
-	// When it expires, both connections are closed. If it is turned off, plain TCP connections are relayed
-	// without copying data through the memory of the process where the system supports it.
+	// When it expires, both connections are closed.
+	//
+	// It is also the only limit for a session where one side has finished sending and the other one is silent.
+	// TCP does not show whether a side that has finished sending still reads, so a session whose client has
+	// gone stays until the server sends something, closes its connection or this limit expires.
+	//
+	// If it is turned off, plain TCP connections are relayed without copying data through the memory
+	// of the process where the system supports it.
 	// OPTIONAL, default DefaultIdleTimeout.
 	IdleTimeout time.Duration
 }
@@ -261,6 +274,12 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //   - Handling client commands, such as CONNECT, BIND, and UDP ASSOCIATE.
 //   - Establishing connections with the target server and facilitating data exchange
 //     between the client and the remote server.
+//
+// Each direction is relayed until its own end: when one side has finished sending, the other one gets
+// the end of the stream and can still send. The session ends when both sides have finished or when relaying
+// fails in one direction. To pass the end on to the client, conn needs a method CloseWrite() error,
+// as *net.TCPConn has it. Without the method, or if it returns an error, the session ends as soon as
+// the remote server has finished sending.
 //
 // Parameters:
 //
