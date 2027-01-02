@@ -147,6 +147,9 @@ Every phase of a session is limited. Zero means the default value, a negative va
 
 An expired limit is reported to `onError` by an error that matches `os.ErrDeadlineExceeded`.
 
+A reply that refuses a command takes at most 10 seconds, as RFC 1928 demands. A shorter `HandshakeTimeout` applies to it,
+too, but a longer one or one that is turned off does not extend these 10 seconds.
+
 If a domain name has several addresses, `ConnectTimeout` is divided between them, so a silent address does not keep
 the proxy from the next one. An address gets at least 2 seconds, so a limit that is not longer leaves no time for
 a second one.
@@ -166,14 +169,20 @@ socks5.HandleContext(ctx, conn, onError)
 
 ### Closing the connection and errors
 The client connection belongs to `Handle`: when `Handle` or `HandleContext` returns, it is closed, whatever has ended
-the session. A client that is refused gets its reply before. Closing the connection once more after the return does
-no harm.
+the session. Closing the connection once more after the return does no harm.
 
-`onError` gets what has gone wrong, `nil` in its place turns the reports off. While data is relayed, a client or a server
+A client that is refused gets a reply before: if `Write` of the connection succeeds, the whole reply has been handed to
+the connection before it is closed. This does not guarantee the delivery. The proxy reads nothing more after a refusal,
+and a client that has sent data which the proxy has not read may lose the reply.
+
+`onError` gets what has gone wrong, `nil` in its place turns the reports off. Every refused client is reported, also one
+that asks for UDP ASSOCIATE or for BIND without `Options.Listen`. If a command is refused and the reply cannot be sent,
+`onError` is called twice: first with the reason, then with the error of sending. While data is relayed, a client or a server
 that is just gone, for example after a reset of the connection, is an ordinary end and is not reported. Any other failure
 has cut the session off, for example a deadline that a connection sets itself or a GSSAPI message that cannot be decoded.
 `onError` gets the first such failure, on whatever side, when the session has ended. If the context or `IdleTimeout` ends
-the session before, `onError` gets only their error. All calls come after the connections have been closed.
+the session before, `onError` gets only their error. All calls come after the connections have been closed, so a slow
+`onError` delays neither a reply nor the closing.
 
 A panic in your code, in a function of `Options`, a method of GSSAPI, a connection, a listener or `onError`, does not end
 the process if you recover from it around `Handle`: it arrives there with its value, in whatever goroutine the code has
@@ -195,7 +204,8 @@ The connection that it returns may have any local address. If it is not a TCP ad
 
 ### BIND
 BIND lets the client receive one connection from a peer. It is off until `Options.Listen` provides the listener, and
-a client that asks for it then gets the reply "not allowed".
+a client that asks for it then gets the reply "not allowed". An error of `Listen`, such as `ErrNotAllowed`, selects
+the reply in the same way as an error of `Connect`.
 
 #### The expected peer
 Only the host that the client has named in its request may connect. The IP address of the peer is compared, its port is

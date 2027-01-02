@@ -753,7 +753,6 @@ func TestClientConnection_closedBeforeErrorsAreReported(t *testing.T) {
 
 	takes := func(s *trappedSession) { s.takeReplies() }
 	leaves := func(s *trappedSession) { _ = s.raw.Close() }
-	stays := func(*trappedSession) {}
 	refused := trapOptions{command: connect, failure: ErrConnectionRefused}
 
 	tests := map[string]struct {
@@ -768,7 +767,7 @@ func TestClientConnection_closedBeforeErrorsAreReported(t *testing.T) {
 			refused, (*trappedSession).request, leaves, 0, []error{ErrConnectionRefused, io.ErrClosedPipe},
 		},
 		"CONNECT fails, client does not take the reply": {
-			refused, (*trappedSession).request, stays, DefaultHandshakeTimeout,
+			refused, (*trappedSession).request, func(*trappedSession) {}, limitOfRefusal,
 			[]error{ErrConnectionRefused, os.ErrDeadlineExceeded},
 		},
 		"CONNECT fails, context ends before the reply is taken": {
@@ -791,7 +790,9 @@ func TestClientConnection_closedBeforeErrorsAreReported(t *testing.T) {
 			trapOptions{command: connect}, (*trappedSession).relay, func(s *trappedSession) { s.stop() }, 0,
 			[]error{context.Canceled},
 		},
-		"not offered command": {trapOptions{command: udpAssoc}, (*trappedSession).request, takes, 0, nil},
+		"not offered command": {
+			trapOptions{command: udpAssoc}, (*trappedSession).request, takes, 0, []error{errUnsupportedCommand},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

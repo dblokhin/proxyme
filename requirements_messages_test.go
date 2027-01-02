@@ -614,9 +614,10 @@ func TestWholeMessage_anyPieces(t *testing.T) {
 
 // When the client has sent all of a message and waits, the proxy acts on it without waiting for a further byte: it replies,
 // or it refuses the message and Handle returns. This also holds if a part of the message has the length zero: a greeting
-// without methods, an empty username, password or domain name, a GSSAPI message without a token.
+// without methods, an empty username, password or domain name, a GSSAPI message without a token. The refusal of an empty
+// username or password is X'01' X'FF', see TestPasswordLogin_invalidRequest.
 // Reason: otherwise both sides wait for each other until HandshakeTimeout.
-// Source: follows.
+// Source: follows, the reply to an empty username or password from issue #43.
 func TestWholeMessage_actsWithoutFurtherByte(t *testing.T) {
 	t.Parallel()
 
@@ -639,15 +640,20 @@ func TestWholeMessage_actsWithoutFurtherByte(t *testing.T) {
 		s.sendRest(args.message)
 		require.Len(t, s.expectReturn(), 1, "calls of onError")
 	}
+	// denies checks in addition that the client gets the failure of RFC 1929.
+	denies := func(t *testing.T, s *session, args args) {
+		require.Equal(t, []byte{1, 0xff}, s.sendRest(args.message))
+		require.Len(t, s.expectReturn(), 1, "calls of onError")
+	}
 
 	tests := map[string]test{
 		"replies, GSSAPI authentication without a token": {
 			args{gssLogin.exchanges[:1], gssMessage(gssAuthentication, nil)}, replies(gssLogin.exchanges[1].reply)},
 		"refuses, greeting without methods": {args{nil, []byte{5, 0}}, refuses},
-		"refuses, empty username":           {args{passwordLogin.exchanges[:1], credentials("", "pass")}, refuses},
-		"refuses, empty password":           {args{passwordLogin.exchanges[:1], credentials("user", "")}, refuses},
+		"refuses, empty username":           {args{passwordLogin.exchanges[:1], credentials("", "pass")}, denies},
+		"refuses, empty password":           {args{passwordLogin.exchanges[:1], credentials("user", "")}, denies},
 		"refuses, empty username and password": {
-			args{passwordLogin.exchanges[:1], credentials("", "")}, refuses},
+			args{passwordLogin.exchanges[:1], credentials("", "")}, denies},
 		"refuses, protection level without a token": {
 			args{gssLogin.exchanges[:2], gssMessage(gssProtection, nil)}, refuses},
 		"refuses, empty domain name": {

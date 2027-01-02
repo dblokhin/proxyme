@@ -8,12 +8,12 @@ import (
 // as defined http://www.ietf.org/rfc/rfc1928.txt
 // as defined http://www.ietf.org/rfc/rfc1929.txt
 
-type loginStatus uint8
+// loginAccepted is the status that lets the client in by username and password
+const loginAccepted uint8 = 0
 
-const (
-	success loginStatus = 0
-	denied  loginStatus = 0xff
-)
+// refused ends the message X'01' X'FF', which refuses a client in both subnegotiations: it is a status in RFC 1929 and
+// stands in place of the message type in RFC 1961.
+const refused uint8 = 0xff
 
 type authHandler interface {
 	// auth method according to rfc 1928
@@ -49,24 +49,29 @@ func (a usernameAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) 
 	}
 
 	if err := req.validate(); err != nil {
-		return conn, err
+		if req.version != subnVersion {
+			return conn, err // the sender does not speak this protocol and would not understand a reply
+		}
+		return conn, refuse(conn, err)
 	}
 
-	resp := loginReply{success}
-	err := a.authenticator(req.username, req.password)
-	if err != nil {
-		resp.status = denied
+	if err := a.authenticator(req.username, req.password); err != nil {
+		return conn, refuse(conn, err)
 	}
 
-	// server response
-	if _, err := resp.WriteTo(conn); err != nil {
+	if _, err := writeMessage(conn, []byte{subnVersion, loginAccepted}); err != nil {
 		return conn, fmt.Errorf("sock write: %w", err)
 	}
 
-	// If the server returns a `failure' (STATUS value other than X'00') status,
-	// it MUST close the  connection.
-	// It will close if err != nil
-	return conn, err
+	return conn, nil
+}
+
+// refuse tells the client that its authentication is refused and returns the reason, which ends the session. The reason
+// is what the owner of the server needs, so a failure to tell the client does not replace it.
+func refuse(conn io.Writer, reason error) error {
+	_, _ = writeMessage(conn, []byte{subnVersion, refused})
+
+	return reason
 }
 
 const (
@@ -79,9 +84,6 @@ const (
 
 	// gssNoProtection is the protection level without encapsulation. RFC 1961 does not know it, but curl needs it.
 	gssNoProtection byte = 0
-
-	// gssRefused stands in place of the message type and ends the message
-	gssRefused uint8 = 0xff
 )
 
 type gssapiAuth struct {
@@ -97,7 +99,7 @@ func (a gssapiAuth) method() authMethod {
 func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	gssapi, err := a.gssapi()
 	if err != nil {
-		return conn, refuseGSS(conn, err)
+		return conn, refuse(conn, err)
 	}
 
 	// authenticate stage: one round for each token of the client until the context is complete.
@@ -148,7 +150,7 @@ func gssRound(conn io.ReadWriter, messageType uint8, answer func(token []byte) (
 
 	reply, err := gssReply(request, messageType, answer)
 	if err != nil {
-		return refuseGSS(conn, err)
+		return refuse(conn, err)
 	}
 
 	if _, err := writeMessage(conn, reply); err != nil {
@@ -172,14 +174,6 @@ func gssReply(request gssapiMessage, messageType uint8, answer func(token []byte
 	reply := gssapiMessage{version: subnVersion, messageType: messageType, token: token}
 
 	return reply.encode()
-}
-
-// refuseGSS tells the client that it is refused and returns the reason. The reason is what the owner of the server
-// needs, so a failure to tell the client does not replace it.
-func refuseGSS(conn io.Writer, reason error) error {
-	_, _ = writeMessage(conn, []byte{subnVersion, gssRefused})
-
-	return reason
 }
 
 // agreeProtection returns the agreed protection level and the answer that tells it to the client. The token holds

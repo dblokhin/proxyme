@@ -486,23 +486,32 @@ func TestGSSCalls_hangingMethodKeepsNoSession(t *testing.T) {
 
 // bindWaits are the ways in which the wait of BIND for its peer comes to its second reply.
 var bindWaits = map[string]struct {
-	peer  bool // the peer arrives, otherwise BindTimeout expires
-	reply commandStatus
+	peer   bool // the peer arrives, otherwise BindTimeout expires
+	reply  commandStatus
+	within time.Duration // Decode that returns before this time lets the client get the reply
 }{
-	"peer arrives":        {true, succeeded},
-	"BindTimeout expires": {false, ttlExpired},
+	"peer arrives":        {true, succeeded, DefaultHandshakeTimeout},
+	"BindTimeout expires": {false, ttlExpired, limitOfRefusal},
+}
+
+// stuckBind is a session of BIND in which Decode hangs.
+type stuckBind struct {
+	gssSession
+	listener *peerListener
+	peer     *memoryConn // the end of the peer, nil if there is none
+	call     *stuckCall
 }
 
 // startStuckBind starts a session with the implementation of newStuckGSSAPI in which Decode hangs while BIND waits
-// for its peer. Then the peer arrives or BindTimeout expires. The result is the end of the peer, nil if there is none.
-func startStuckBind(t *testing.T, ctx context.Context, peerArrives bool) (gssSession, *memoryConn, *stuckCall) {
+// for its peer. Then the peer arrives or BindTimeout expires.
+func startStuckBind(t *testing.T, ctx context.Context, peerArrives bool, handshakeTimeout time.Duration) stuckBind {
 	t.Helper()
 	gssapi, call := newStuckGSSAPI(t, "Decode")
 	operations, listener := listening(t)
 	svc := &SOCKS5{
 		auth:             byGSSAPI(gssapi),
 		listen:           operations.Listen,
-		handshakeTimeout: DefaultHandshakeTimeout,
+		handshakeTimeout: handshakeTimeout,
 		bindTimeout:      DefaultBindTimeout,
 	}
 	s := startGSSSession(t, with(ctx, svc))
@@ -519,12 +528,14 @@ func startStuckBind(t *testing.T, ctx context.Context, peerArrives bool) (gssSes
 		time.Sleep(DefaultBindTimeout)
 	}
 	call.expectAlone(t)
-	return s, peer, call
+	return stuckBind{s, listener, peer, call}
 }
 
 // If Decode is still running when BIND has to send its second reply, because the peer has arrived or BindTimeout has
-// expired, Encode is called for this reply only after Decode has returned. If this happens within HandshakeTimeout, the
-// client gets the reply as usual: X'00' (succeeded), and the peer gets the data of the client, or X'06' (TTL expired).
+// expired, Encode is called for this reply only after Decode has returned. The client then gets the reply as usual:
+//   - X'00' (succeeded) if this happens within HandshakeTimeout, and the peer gets the data of the client,
+//   - X'06' (TTL expired) if this happens within 10 seconds.
+//
 // Reason: the exclusion also holds while BIND waits, and a call that only takes long breaks nothing.
 func TestGSSCalls_secondReplyWaitsForDecode(t *testing.T) {
 	t.Parallel()
@@ -533,8 +544,9 @@ func TestGSSCalls_secondReplyWaitsForDecode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				s, peer, call := startStuckBind(t, t.Context(), wait.peer)
-				time.Sleep(DefaultHandshakeTimeout - time.Nanosecond)
+				s := startStuckBind(t, t.Context(), wait.peer, DefaultHandshakeTimeout)
+				peer, call := s.peer, s.call
+				time.Sleep(wait.within - time.Nanosecond)
 				call.expectAlone(t)
 
 				call.finish(nil)
@@ -553,10 +565,18 @@ func TestGSSCalls_secondReplyWaitsForDecode(t *testing.T) {
 }
 
 // If Decode hangs while BIND waits for its peer, and then the peer arrives or BindTimeout expires, the second reply waits
-// for Decode no longer than the limit for sending a reply, HandshakeTimeout. When this limit expires or the context of
-// HandleContext ends, Handle returns at once, the client has got no second reply, and its connection and the one of
-// the peer are closed. The last error that onError gets matches os.ErrDeadlineExceeded or the error of the context.
-// Reason: the exclusion must not take the end of the session away.
+// for Decode no longer than the limit for sending this reply:
+//   - HandshakeTimeout after the peer has arrived,
+//   - 10 seconds after BindTimeout has expired, also if HandshakeTimeout is turned off, see
+//     TestRefusalReply_takes10SecondsAtMost.
+//
+// When this limit expires or the context of HandleContext ends, Handle returns at once, the client has got no second
+// reply, and its connection, the one of the peer and the listener are closed. The last error that onError gets matches
+// os.ErrDeadlineExceeded or the error of the context. After BindTimeout it is the second one, the first is that of
+// BindTimeout.
+// Reason: the exclusion must not take the end of the session away. Without the 10 seconds Handle would never return if
+// HandshakeTimeout is turned off.
+// Source: owner in issue #41, the 10 seconds owner in issue #43.
 //
 // When Decode returns after this, with data or an error, onError is not called again, the library does not panic, and all
 // goroutines of the session end.
@@ -564,48 +584,60 @@ func TestGSSCalls_secondReplyWaitsForDecode(t *testing.T) {
 func TestGSSCalls_hangingDecodeKeepsNoBind(t *testing.T) {
 	t.Parallel()
 
-	stops := map[string]struct {
-		after time.Duration // how long the second reply waits
-		want  error
+	tests := map[string]struct {
+		peer             bool // the peer arrives, otherwise BindTimeout expires
+		handshakeTimeout time.Duration
+		after            time.Duration // how long the second reply waits
+		want             []error
 	}{
-		"HandshakeTimeout": {DefaultHandshakeTimeout, os.ErrDeadlineExceeded},
-		"end of context":   {time.Second, context.Canceled},
+		"peer arrives, HandshakeTimeout": {
+			true, DefaultHandshakeTimeout, DefaultHandshakeTimeout, []error{os.ErrDeadlineExceeded}},
+		"peer arrives, end of context": {true, DefaultHandshakeTimeout, time.Second, []error{context.Canceled}},
+		"BindTimeout expires": {
+			false, DefaultHandshakeTimeout, limitOfRefusal, []error{os.ErrDeadlineExceeded, os.ErrDeadlineExceeded}},
+		"BindTimeout expires, no HandshakeTimeout": {
+			false, 0, limitOfRefusal, []error{os.ErrDeadlineExceeded, os.ErrDeadlineExceeded}},
+		"BindTimeout expires, negative HandshakeTimeout": {
+			false, -1, limitOfRefusal, []error{os.ErrDeadlineExceeded, os.ErrDeadlineExceeded}},
+		"BindTimeout expires, end of context": {
+			false, DefaultHandshakeTimeout, time.Second, []error{os.ErrDeadlineExceeded, context.Canceled}},
 	}
 
-	for name, wait := range bindWaits {
-		for stopName, stop := range stops {
-			for resultName, result := range stuckResults {
-				t.Run(name+", "+stopName+", "+resultName, func(t *testing.T) {
-					t.Parallel()
-					synctest.Test(t, func(t *testing.T) {
-						ctx, cancel := context.WithCancel(t.Context())
-						defer cancel()
-						s, peer, call := startStuckBind(t, ctx, wait.peer)
-						if errors.Is(stop.want, context.Canceled) {
-							time.AfterFunc(stop.after, cancel)
-						}
-						// The client reads all the time, so nothing that the proxy sends can be lost.
-						rest := make(chan []byte, 1)
-						_ = s.raw.SetReadDeadline(time.Time{})
-						go func() {
-							got, _ := io.ReadAll(s.raw)
-							rest <- got
-						}()
+	for name, tt := range tests {
+		for resultName, result := range stuckResults {
+			t.Run(name+", "+resultName, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					s := startStuckBind(t, ctx, tt.peer, tt.handshakeTimeout)
+					if errors.Is(tt.want[len(tt.want)-1], context.Canceled) {
+						time.AfterFunc(tt.after, cancel)
+					}
+					// The client reads all the time, so nothing that the proxy sends can be lost.
+					rest := make(chan []byte, 1)
+					_ = s.raw.SetReadDeadline(time.Time{})
+					go func() {
+						got, _ := io.ReadAll(s.raw)
+						rest <- got
+					}()
 
-						expectAfter(t, stop.after, func() {
-							errs := s.expectReturn()
-							require.NotEmpty(t, errs, "onError was not called")
-							require.ErrorIs(t, errs[len(errs)-1], stop.want)
-						})
-						require.True(t, s.raw.other.isClosed(), "the client connection is still open")
-						if peer != nil {
-							require.True(t, peer.other.isClosed(), "the connection to the peer is still open")
+					expectAfter(t, tt.after, func() {
+						errs := s.expectReturn()
+						require.Len(t, errs, len(tt.want), "calls of onError")
+						for i, want := range tt.want {
+							require.ErrorIs(t, errs[i], want)
 						}
-						call.expectQuietEnd(t, s.session, result)
-						require.Empty(t, <-rest, "the client got a second reply")
 					})
+					require.True(t, s.raw.other.isClosed(), "the client connection is still open")
+					require.True(t, isClosed(s.listener.closed), "the BIND listener is still open")
+					if s.peer != nil {
+						require.True(t, s.peer.other.isClosed(), "the connection to the peer is still open")
+					}
+					s.call.expectQuietEnd(t, s.session, result)
+					require.Empty(t, <-rest, "the client got a second reply")
 				})
-			}
+			})
 		}
 	}
 }

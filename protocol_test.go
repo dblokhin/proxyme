@@ -3,10 +3,13 @@ package proxyme
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -365,11 +368,12 @@ func Test_runBind(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		args args
-		want commandStatus
+		args   args
+		want   error
+		status commandStatus
 	}{
-		"no listen":  {args{noListen: true}, notAllowed},
-		"yes listen": {args{}, succeeded},
+		"no listen":  {args{noListen: true}, ErrNotAllowed, notAllowed},
+		"yes listen": {args{}, nil, succeeded},
 	}
 	// Listen is not called yet.
 	setupMocks := func(t *testing.T) mockSet { return mockSet{NewMockOperations(gomock.NewController(t))} }
@@ -384,9 +388,37 @@ func Test_runBind(t *testing.T) {
 			}
 
 			got, gotErr := runBind(state)
-			require.NoError(t, gotErr)
+			require.ErrorIs(t, gotErr, tt.want)
 			require.NotNil(t, got)
-			require.Equal(t, tt.want, state.status)
+			require.Equal(t, tt.status, state.status)
+		})
+	}
+}
+
+func Test_statusOf(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		reason error
+	}
+
+	tests := map[string]struct {
+		args args
+		want commandStatus
+	}{
+		"wrapped error of the table": {args{fmt.Errorf("listen: %w", ErrTTLExpired)}, ttlExpired},
+		"limit":                      {args{newLimit("bind", time.Hour).expired()}, ttlExpired},
+		"limit during accept":        {args{fmt.Errorf("%w: %w", errAccept, errExpired)}, ttlExpired},
+		"accept, error of the table": {args{fmt.Errorf("%w: %w", errAccept, ErrNotAllowed)}, sockFailure},
+		"timeout that is no limit":   {args{os.ErrDeadlineExceeded}, sockFailure},
+		"command not offered":        {args{fmt.Errorf("%w: 3", errUnsupportedCommand)}, notSupported},
+		"empty domain name":          {args{errEmptyName}, hostUnreachable},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, statusOf(tt.args.reason))
 		})
 	}
 }

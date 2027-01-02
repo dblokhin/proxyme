@@ -105,6 +105,33 @@ func Test_usernameAuth_auth(t *testing.T) {
 				require.Equal(t, 1, asked)
 			},
 		},
+		"auth failed, network error": { // the reason is not lost
+			args: args{verdict: errDenied},
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectData(ms.conn, request)
+				ms.conn.EXPECT().Write([]byte{1, 0xff}).Return(0, errUnitWrite)
+				return ms
+			},
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errDenied)
+				require.Equal(t, 1, asked)
+			},
+		},
+		"empty username": {
+			setupMocks: answers(credentials("", password), []byte{1, 0xff}),
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errEmptyUsername)
+				require.Zero(t, asked)
+			},
+		},
+		"empty password": {
+			setupMocks: answers(credentials(username, ""), []byte{1, 0xff}),
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errEmptyPassword)
+				require.Zero(t, asked)
+			},
+		},
 	}
 
 	for name, tt := range tests {

@@ -1633,11 +1633,13 @@ func (l failingListener) Accept() (net.Conn, error) {
 
 // If BIND fails after the first reply for a reason other than the client, the client gets a second reply, and then
 // Handle closes the client connection before it returns. The reply is X'06' (TTL expired) if BindTimeout has expired,
-// and X'01' (general failure) if the listener fails or the peer has no TCP address. onError is called once.
+// and X'01' (general failure) if the listener fails or the peer has no TCP address. An error of Accept gives X'01' also
+// if it matches an error that Options.Connect and Options.Listen may return, such as ErrNotAllowed: these errors are
+// the contract of the two functions, and Accept belongs to the listener. onError is called once.
 // Reason: the proxy is reading from the client at this moment, and for a connection without deadlines only closing ends
 // that. Otherwise a goroutine would stay behind and take bytes from the caller. RFC 1928 demands closing
 // after a failure.
-// Source: chosen by the agents.
+// Source: chosen by the agents, the error of Accept that matches another one from the owner in issue #43.
 func TestBindWait_failureClosesClientConnection(t *testing.T) {
 	t.Parallel()
 
@@ -1678,6 +1680,11 @@ func TestBindWait_failureClosesClientConnection(t *testing.T) {
 	for name, failure := range map[string]error{
 		"listener fails":                 errors.New("refused by the test"),
 		"listener closed by the program": net.ErrClosed,
+		"ErrNotAllowed":                  ErrNotAllowed,
+		"ErrNetworkUnreachable":          ErrNetworkUnreachable,
+		"ErrHostUnreachable":             fmt.Errorf("accept: %w", ErrHostUnreachable),
+		"ErrConnectionRefused":           ErrConnectionRefused,
+		"ErrTTLExpired":                  ErrTTLExpired,
 	} {
 		tests[name] = test{
 			args: args{
