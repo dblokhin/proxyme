@@ -289,7 +289,8 @@ type gssapiMessage struct {
 	token       []byte
 }
 
-// encode returns the message as it is sent.
+// encode returns the message as it is sent. It keeps nothing of the token, which belongs to the implementation
+// of GSSAPI.
 func (m *gssapiMessage) encode() ([]byte, error) {
 	if len(m.token) > gssMaxTokenSize {
 		return nil, errInvalidTokenSize
@@ -301,15 +302,6 @@ func (m *gssapiMessage) encode() ([]byte, error) {
 	message = append(message, m.token...)
 
 	return message, nil
-}
-
-func (m *gssapiMessage) WriteTo(w io.Writer) (int64, error) {
-	message, err := m.encode()
-	if err != nil {
-		return 0, err
-	}
-
-	return writeMessage(w, message)
 }
 
 func (m *gssapiMessage) ReadFrom(reader io.Reader) (int64, error) {

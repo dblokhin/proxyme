@@ -453,7 +453,7 @@ func Test_commandReply_WriteTo(t *testing.T) {
 	}
 }
 
-func Test_gssapiMessage_WriteTo(t *testing.T) {
+func Test_gssapiMessage_encode(t *testing.T) {
 	t.Parallel()
 	// +------+------+------+.......................+
 	// + ver  | mtyp | len  |       token           |
@@ -461,36 +461,14 @@ func Test_gssapiMessage_WriteTo(t *testing.T) {
 	// + 0x01 | 0x01 | 0x02 | up to 2^16 - 1 octets |
 	// +------+------+------+.......................+
 	token := []byte{1, 2, 3, 4, 5, 6, 7, 9, 10} // for test len within a byte
-	message := append([]byte{1, gssAuthentication, 0, 9}, token...)
+	message := gssapiMessage{1, gssAuthentication, token}
 
-	type args struct {
-		message gssapiMessage
-	}
+	got, err := message.encode()
+	require.NoError(t, err)
+	clear(token) // the message does not share its memory
+	require.Equal(t, []byte{1, gssAuthentication, 0, 9, 1, 2, 3, 4, 5, 6, 7, 9, 10}, got)
 
-	tests := map[string]struct {
-		args       args
-		setupMocks func(t *testing.T) writeMocks
-		check      func(t *testing.T, n int64, gotErr error)
-	}{
-		"common": {
-			args{gssapiMessage{1, gssAuthentication, token}}, takesMessage(message), written(len(message)),
-		},
-		"invalid token size": {
-			args{gssapiMessage{1, gssAuthentication, make([]byte, maxTokenSize+1)}},
-			getsNothing, notWritten(errInvalidTokenSize),
-		},
-		"network error": {
-			args{gssapiMessage{1, gssAuthentication, token}}, failsToWrite, notWritten(errUnitWrite),
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ms := tt.setupMocks(t)
-
-			n, gotErr := tt.args.message.WriteTo(ms.w)
-			tt.check(t, n, gotErr)
-		})
-	}
+	message.token = make([]byte, maxTokenSize+1)
+	_, err = message.encode()
+	require.ErrorIs(t, err, errInvalidTokenSize)
 }
