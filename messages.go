@@ -8,11 +8,23 @@ import (
 	"net"
 )
 
+// Reasons to refuse a message.
 var (
-	errInvalidAddrType  = errors.New("invalid address type")
-	errInvalidAddr      = errors.New("invalid address")
-	errInvalidTokenSize = errors.New("invalid token size")
-	errEmptyName        = fmt.Errorf("%w: empty domain name", ErrHostUnreachable)
+	errInvalidAuthVersion = errors.New("invalid authenticate.version")
+	errEmptyMethods       = errors.New("empty authenticate.methods")
+
+	errInvalidCommandVersion = errors.New("invalid command.version")
+	errInvalidAddrType       = errors.New("invalid address type")
+	errInvalidRsv            = errors.New("invalid command.rsv")
+	errInvalidAddr           = errors.New("invalid address")
+	errEmptyName             = fmt.Errorf("%w: empty domain name", ErrHostUnreachable)
+	errInvalidPort           = errors.New("invalid port")
+
+	errInvalidSubnVersion = errors.New("invalid subnegotion version")
+	errEmptyUsername      = errors.New("empty username")
+	errEmptyPassword      = errors.New("empty password")
+	errInvalidTokenSize   = errors.New("invalid token size")
+	errInvalidMessageType = errors.New("invalid gssapi subnegation message type")
 )
 
 // A message is one thing for the connection: it is written by one call of Write or not at all, and read in a few
@@ -72,11 +84,11 @@ func (a *authRequest) ReadFrom(r io.Reader) (int64, error) {
 
 func (a *authRequest) validate() error {
 	if a.version != protoVersion {
-		return fmt.Errorf("invalid authenticate.version: %d", a.version)
+		return fmt.Errorf("%w: %d", errInvalidAuthVersion, a.version)
 	}
 
 	if len(a.methods) == 0 {
-		return fmt.Errorf("empty authenticate.methods")
+		return errEmptyMethods
 	}
 
 	return nil
@@ -141,7 +153,7 @@ func (c *commandRequest) ReadFrom(r io.Reader) (int64, error) {
 // validate returns the first reason why the command cannot be carried out, as far as the command itself shows it.
 func (c *commandRequest) validate() error {
 	if c.version != protoVersion {
-		return fmt.Errorf("invalid command.version: %d", c.version)
+		return fmt.Errorf("%w: %d", errInvalidCommandVersion, c.version)
 	}
 
 	if !c.addressType.known() {
@@ -149,7 +161,7 @@ func (c *commandRequest) validate() error {
 	}
 
 	if c.rsv != 0 {
-		return fmt.Errorf("invalid command.rsv: %d", c.rsv)
+		return fmt.Errorf("%w: %d", errInvalidRsv, c.rsv)
 	}
 
 	if (c.addressType == ipv4 && len(c.addr) != net.IPv4len) ||
@@ -164,7 +176,7 @@ func (c *commandRequest) validate() error {
 			return errEmptyName
 		}
 		if c.port == 0 {
-			return fmt.Errorf("invalid port: %d", c.port)
+			return fmt.Errorf("%w: %d", errInvalidPort, c.port)
 		}
 	}
 
@@ -238,15 +250,15 @@ func (r *loginRequest) ReadFrom(reader io.Reader) (int64, error) {
 
 func (r *loginRequest) validate() error {
 	if r.version != subnVersion {
-		return fmt.Errorf("invalid subnegotion version: %d", r.version)
+		return fmt.Errorf("%w: %d", errInvalidSubnVersion, r.version)
 	}
 
 	if len(r.username) == 0 {
-		return fmt.Errorf("empty username")
+		return errEmptyUsername
 	}
 
 	if len(r.password) == 0 {
-		return fmt.Errorf("empty password")
+		return errEmptyPassword
 	}
 
 	return nil
@@ -305,7 +317,7 @@ func (m *gssapiMessage) ReadFrom(reader io.Reader) (int64, error) {
 
 func (m *gssapiMessage) validate(messageType uint8) error {
 	if m.version != subnVersion {
-		return fmt.Errorf("invalid subnegotion version: %d", m.version)
+		return fmt.Errorf("%w: %d", errInvalidSubnVersion, m.version)
 	}
 
 	if len(m.token) > gssMaxTokenSize {
@@ -313,7 +325,7 @@ func (m *gssapiMessage) validate(messageType uint8) error {
 	}
 
 	if m.messageType != messageType {
-		return fmt.Errorf("invalid gssapi subnegation message type: %d", m.messageType)
+		return fmt.Errorf("%w: %d", errInvalidMessageType, m.messageType)
 	}
 
 	return nil
