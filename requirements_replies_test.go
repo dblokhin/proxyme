@@ -279,7 +279,7 @@ func TestConnect_unresolvableName(t *testing.T) {
 //   - X'03' network unreachable, X'04' host unreachable, X'05' connection refused,
 //   - X'06' (TTL expired) if the system gives the attempt up because nobody answers (ETIMEDOUT). This is the same reply
 //     as for an expired ConnectTimeout, because the client sees the same: no answer in time.
-//   - X'01' (general failure) for any other error.
+//   - X'01' (general failure) for any other error that is not a timeout.
 //
 // onError gets an error that matches the corresponding one of package proxyme, or the one of the system for X'01'.
 // Reason: the client can tell its user what is wrong or decide whether another attempt makes sense.
