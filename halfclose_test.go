@@ -635,13 +635,13 @@ func TestHalfClose_GSSAPI(t *testing.T) {
 			expectStream(t, s.server, []byte("request"))
 			time.Sleep(shortLimit)
 
-			if err := sendAndEnd(s.server, []byte("answer")); err != nil {
-				t.Fatalf("send the answer: %v", err)
+			answer, sent := pattern(1<<20), make(chan error, 1)
+			go func() { sent <- sendAndEnd(s.server, answer) }()
+			expectStream(t, &gssClient{Conn: s.client}, answer)
+			if err := <-sent; err != nil {
+				t.Errorf("send the answer: %v", err)
 			}
-			if got := s.receiveGSS(gssEncapsulation, len("answer")); string(got) != "answer" {
-				t.Errorf("the client got %q, want %q", got, "answer")
-			}
-			s.expectHeldClosed()
+			s.expectNormalEnd()
 		})
 
 		for _, kind := range endingKinds {

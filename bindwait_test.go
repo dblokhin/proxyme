@@ -152,7 +152,8 @@ func (w *waiting) expectReleased() []error {
 // data in GSSAPI messages.
 type gssClient struct {
 	net.Conn
-	rest []byte
+	added int // how many bytes Encode of the proxy puts in front of the data
+	rest  []byte
 }
 
 // gssMaxPart is the largest part of the data that gssClient puts into one message.
@@ -171,7 +172,10 @@ func (c *gssClient) Read(p []byte) (int, error) {
 		if _, err := io.ReadFull(c.Conn, token); err != nil {
 			return 0, err
 		}
-		c.rest = mask(token)
+		if len(token) < c.added {
+			return 0, fmt.Errorf("a token of %d bytes, want at least %d", len(token), c.added)
+		}
+		c.rest = mask(token[c.added:])
 	}
 	n := copy(p, c.rest)
 	c.rest = c.rest[n:]
@@ -190,15 +194,6 @@ func (c *gssClient) Write(p []byte) (int, error) {
 }
 
 func (c *gssClient) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
-
-// answer is what the peer sends to the client in the tests. With GSSAPI it is a single portion, and nothing may follow:
-// relaying to such a client stops after the first one, see issue #12.
-func (k waitKind) answer() []byte {
-	if k.gss {
-		return []byte("answer")
-	}
-	return pattern(1 << 20)
-}
 
 // If the client closes its connection while BIND waits, and has sent nothing since its command, the listener and
 // the client connection are closed without a second reply, and Handle returns. All this happens at once, not after
@@ -406,7 +401,7 @@ func TestBindWait_keepsDataOfClient(t *testing.T) {
 	test := func(t *testing.T, b bindWait, portions [][]byte, endEarly bool) {
 		w := b.start(t)
 		client := w.client.(endingConn)
-		early, late, answer := append(b.with, bytes.Join(portions, nil)...), []byte("late"), b.kind.answer()
+		early, late, answer := append(b.with, bytes.Join(portions, nil)...), []byte("late"), pattern(1<<20)
 
 		sent := make(chan error, 1)
 		go func() {
@@ -718,7 +713,7 @@ func TestBindWait_clientFinishesAfterPeerIsAccepted(t *testing.T) {
 			peer := w.connect()
 			w.receive(1)
 			conn.finish()
-			expectHalfClose(w, peer, 9, kind.answer())
+			expectHalfClose(w, peer, 9, pattern(1<<20))
 		})
 	})
 
@@ -737,7 +732,7 @@ func TestBindWait_clientFinishesAfterPeerIsAccepted(t *testing.T) {
 					return askedConn{c.(*net.TCPConn), new(sync.Once), func() { conn.finish() }}
 				},
 			}.start(t)
-			expectHalfClose(w, w.connect(), 10, kind.answer())
+			expectHalfClose(w, w.connect(), 10, pattern(1<<20))
 		})
 	})
 }
