@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -176,19 +177,19 @@ func Test_upload(t *testing.T) {
 		args       args
 		setupMocks func(t *testing.T) mockSet
 		wantErr    error
-		wantFailed int // how often the failure of the server is reported
+		wantFailed []error // the reported failures of the server
 	}{
-		"end is passed on":          {args{one, io.EOF}, takes(nil, nil), nil, 0},
-		"client fails":              {args{one, errUnitRead}, takes(nil), errUnitRead, 0},
-		"server fails":              {args{several, io.EOF}, takes(errUnitWrite), nil, 1},
-		"server fails, then client": {args{several, errUnitRead}, takes(errUnitWrite), errUnitRead, 1},
-		"end fails":                 {args{one, io.EOF}, takes(nil, errEnd), errEnd, 0},
+		"end is passed on":          {args{one, io.EOF}, takes(nil, nil), nil, nil},
+		"client fails":              {args{one, errUnitRead}, takes(nil), errUnitRead, nil},
+		"server fails":              {args{several, io.EOF}, takes(errUnitWrite), nil, []error{errUnitWrite}},
+		"server fails, then client": {args{several, errUnitRead}, takes(errUnitWrite), errUnitRead, []error{errUnitWrite}},
+		"end fails":                 {args{one, io.EOF}, takes(nil, errEnd), errEndNotPassed, nil},
 		"end finds a broken connection": {
-			args{one, io.EOF}, takes(nil, &net.OpError{Err: syscall.ENOTCONN}), nil, 1,
+			args{one, io.EOF}, takes(nil, &net.OpError{Err: syscall.ENOTCONN}), nil, []error{syscall.ENOTCONN},
 		},
 		"no CloseWrite": {args{one, io.EOF}, func(t *testing.T) mockSet {
 			return mockSet{struct{ io.Writer }{takes(nil)(t).remote}}
-		}, errors.ErrUnsupported, 0},
+		}, errEndNotPassed, nil},
 	}
 
 	for name, tt := range tests {
@@ -200,10 +201,14 @@ func Test_upload(t *testing.T) {
 				pieces = append(pieces, strings.NewReader(piece))
 			}
 			client := io.MultiReader(append(pieces, endedReader{tt.args.end})...)
-			failed := make(chan struct{}, 2)
+			var failed []error
+			serverFailed := func(err error) { failed = append(failed, err) }
 
-			require.ErrorIs(t, upload(ms.remote, client, nil, failed), tt.wantErr)
-			require.Len(t, failed, tt.wantFailed)
+			require.ErrorIs(t, upload(ms.remote, client, nil, serverFailed), tt.wantErr)
+			require.Len(t, failed, len(tt.wantFailed))
+			for i, want := range tt.wantFailed {
+				require.ErrorIs(t, failed[i], want)
+			}
 			for _, piece := range pieces {
 				require.Zero(t, piece.(*strings.Reader).Len(), "the client has not been read to the end")
 			}
@@ -236,13 +241,13 @@ func Test_download(t *testing.T) {
 		args       args
 		setupMocks func(t *testing.T) mockSet
 		wantErr    error
-		wantFailed int
+		wantFailed []error
 	}{
-		"end is passed on":                   {args{io.EOF}, takes(nil, nil), nil, 0},
-		"end fails":                          {args{io.EOF}, takes(nil, errEnd), errEnd, 0},
-		"client fails":                       {args{io.EOF}, takes(errUnitWrite), errUnitWrite, 0},
-		"failure of the server is an end":    {args{errUnitRead}, takes(nil, nil), nil, 1},
-		"server fails, end cannot be passed": {args{errUnitRead}, takes(nil, errEnd), errEnd, 1},
+		"end is passed on":                   {args{io.EOF}, takes(nil, nil), nil, nil},
+		"end fails":                          {args{io.EOF}, takes(nil, errEnd), errEndNotPassed, nil},
+		"client fails":                       {args{io.EOF}, takes(errUnitWrite), errUnitWrite, nil},
+		"failure of the server is an end":    {args{errUnitRead}, takes(nil, nil), nil, []error{errUnitRead}},
+		"server fails, end cannot be passed": {args{errUnitRead}, takes(nil, errEnd), errEndNotPassed, []error{errUnitRead}},
 	}
 
 	for name, tt := range tests {
@@ -250,16 +255,80 @@ func Test_download(t *testing.T) {
 			t.Parallel()
 			ms := tt.setupMocks(t)
 			remote := io.MultiReader(strings.NewReader("data"), endedReader{tt.args.end})
-			failed := make(chan struct{}, 2)
+			var failed []error
+			serverFailed := func(err error) { failed = append(failed, err) }
 
-			require.ErrorIs(t, download(ms.client, remote, nil, failed), tt.wantErr)
-			require.Len(t, failed, tt.wantFailed)
+			require.ErrorIs(t, download(ms.client, remote, nil, serverFailed), tt.wantErr)
+			require.Equal(t, tt.wantFailed, failed)
 		})
 	}
 }
 
-// The limit runs from the first failure: that the server also refuses the next data of the client does not extend it.
-func Test_link_secondFailureDoesNotExtendLimit(t *testing.T) {
+// Only a failure of the client that is more than its leaving is an error of the session.
+func Test_link_tellsFailureFromOrdinaryEnd(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		end error // what the client connection gives after its data
+	}
+	type mockSet struct {
+		client, remote *MockTCPConn
+		closed         chan struct{} // ends the Read of the silent server
+	}
+	setupMocks := func(closeWrite ...error) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ctrl := gomock.NewController(t)
+			ms := mockSet{NewMockTCPConn(ctrl), NewMockTCPConn(ctrl), make(chan struct{})}
+			ms.remote.EXPECT().Read(gomock.Any()).DoAndReturn(func([]byte) (int, error) {
+				<-ms.closed
+				return 0, net.ErrClosed
+			})
+			ms.client.EXPECT().CloseWrite().Return(nil)
+			for _, res := range closeWrite {
+				ms.remote.EXPECT().CloseWrite().Return(res)
+			}
+			return ms
+		}
+	}
+	system := func(err error) error { return &net.OpError{Op: "read", Err: err} }
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		want       error
+	}{
+		"failure":                 {args{errUnitRead}, setupMocks(), errUnitRead},
+		"deadline":                {args{system(os.ErrDeadlineExceeded)}, setupMocks(), os.ErrDeadlineExceeded},
+		"cut off":                 {args{io.ErrUnexpectedEOF}, setupMocks(), nil},
+		"closed pipe":             {args{io.ErrClosedPipe}, setupMocks(), nil},
+		"closed":                  {args{system(net.ErrClosed)}, setupMocks(), nil},
+		"reset":                   {args{system(syscall.ECONNRESET)}, setupMocks(), nil},
+		"aborted":                 {args{system(syscall.ECONNABORTED)}, setupMocks(), nil},
+		"broken pipe":             {args{system(syscall.EPIPE)}, setupMocks(), nil},
+		"not connected":           {args{system(syscall.ENOTCONN)}, setupMocks(), nil},
+		"given up by the system":  {args{system(syscall.ETIMEDOUT)}, setupMocks(), nil},
+		"end cannot be passed on": {args{io.EOF}, setupMocks(errUnitWrite), nil},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms := tt.setupMocks(t)
+
+				err := link(&state{conn: ms.client, stream: endedReader{tt.args.end}}, ms.remote)
+				require.ErrorIs(t, err, tt.want)
+
+				close(ms.closed)
+				synctest.Wait() // the direction that link has left behind ends
+			})
+		})
+	}
+}
+
+// The first failure counts: that the server also refuses the next data of the client neither extends the limit nor
+// replaces the error.
+func Test_link_firstFailureCounts(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const pause = afterFailure / 3
@@ -277,7 +346,7 @@ func Test_link_secondFailureDoesNotExtendLimit(t *testing.T) {
 		}()
 
 		start := time.Now() // of the fake clock
-		require.NoError(t, link(&state{conn: client, stream: stream}, remote))
+		require.ErrorIs(t, link(&state{conn: client, stream: stream}, remote), errUnitRead)
 		require.Equal(t, afterFailure, time.Since(start))
 	})
 }

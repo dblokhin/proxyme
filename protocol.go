@@ -25,6 +25,7 @@ var (
 	errRejectedMethods    = errors.New("rejected authenticate methods")
 	errUnsupportedCommand = errors.New("unsupported command")
 	errUnknownAddr        = errors.New("no tcp address with a valid ip")
+	errEndNotPassed       = errors.New("end of the stream cannot be passed on")
 )
 
 // as defined http://www.ietf.org/rfc/rfc1928.txt
@@ -115,8 +116,7 @@ type state struct {
 	command commandRequest     // command of the client to SOCKS5 server
 	status  commandStatus      // server reply/result on command
 
-	// stream is what the client sends after its command, nil until the session starts to read it. From then on
-	// the connection cannot be given back to the caller: only closing it ends the Read that is running.
+	// stream is what the client sends after its command, nil until the session starts to read it.
 	stream io.Reader
 }
 
@@ -549,37 +549,52 @@ func buildDialAddress(addressType int, addr []byte, port int) string {
 // afterFailure is how long a session may go on after the connection to the remote server has failed.
 const afterFailure = 30 * time.Second
 
+// event is what a direction of the relaying tells its session.
+type event struct {
+	err   error // what has failed, nil if nothing has
+	ended bool  // the direction has ended; together with an err the session cannot go on
+}
+
 // link relays data between the client and the remote server until the data has ended in both directions.
 // A side whose connection has failed has nothing more to send, and what is sent to it is dropped. Without the client
 // this ends the session at once. Without the server the client still gets the rest of the answer, and the session has
-// a limit. The caller closes both connections.
+// a limit. The caller closes both connections. The error is the first failure, on whatever side, that is more than
+// an ordinary end, or the reason why await has given up.
 func link(state *state, remote io.ReadWriter) error {
 	idle := newLimit("idle", state.opts.idleTimeout)
 
 	_, err := await(state, idle, func() (struct{}, error) {
-		ended := make(chan error, 2)
-		failed := make(chan struct{}, 2) // each direction notices the failure of the server once at most
-		go func() { ended <- upload(remote, state.stream, idle, failed) }()
-		go func() { ended <- download(state.conn, remote, idle, failed) }()
+		// One channel keeps the order. Each direction has room for all its events: one failure of the server at most
+		// and the end. So none is left behind when the session ends.
+		events := make(chan event, 4)
+		serverFailed := func(err error) { events <- event{err: err} }
+		go func() { events <- event{upload(remote, state.stream, idle, serverFailed), true} }()
+		go func() { events <- event{download(state.conn, remote, idle, serverFailed), true} }()
 
-		var expired <-chan time.Time
+		var (
+			cause   error
+			expired <-chan time.Time
+		)
 		for running := 2; running > 0; {
 			select {
-			case err := <-ended:
-				if err != nil {
-					return struct{}{}, nil
+			case e := <-events:
+				if cause == nil && !ordinary(e.err) {
+					cause = e.err
 				}
-				running--
-			case <-failed:
-				if expired == nil {
+				switch {
+				case e.ended && e.err != nil:
+					return struct{}{}, cause
+				case e.ended:
+					running--
+				case expired == nil:
 					expired = time.After(afterFailure)
 				}
 			case <-expired:
-				return struct{}{}, nil
+				return struct{}{}, cause
 			}
 		}
 
-		return struct{}{}, nil
+		return struct{}{}, cause
 	})
 	if err != nil {
 		return fmt.Errorf("relay: %w", err)
@@ -590,37 +605,61 @@ func link(state *state, remote io.ReadWriter) error {
 
 // upload relays what the client sends, and then its end. It reads until this end also if the server takes nothing
 // any more: the system destroys what the client has not received yet if the connection is closed with unread data.
-// An error means that the session cannot go on.
-func upload(remote io.Writer, client io.Reader, idle *limit, failed chan<- struct{}) error {
+// An error means that the session cannot go on: the client has failed, or errEndNotPassed.
+func upload(remote io.Writer, client io.Reader, idle *limit, serverFailed func(error)) error {
 	readErr, writeErr := relay(remote, client, idle)
 	if readErr != nil {
 		return readErr
 	}
 	if writeErr != nil {
-		failed <- struct{}{}
+		serverFailed(writeErr)
 		_, err := io.Copy(io.Discard, client)
 		return err
 	}
 
-	err := closeWrite(remote)
+	err := passEnd(remote)
 	if errors.Is(err, syscall.ENOTCONN) { // the connection is broken, but its last data may still be on the way
-		failed <- struct{}{}
+		serverFailed(err)
 		return nil
 	}
 	return err
 }
 
 // download relays what the remote server sends, and then its end. To the client a failure of the server is an end too.
-// An error means that the session cannot go on.
-func download(client io.Writer, remote io.Reader, idle *limit, failed chan<- struct{}) error {
+// An error means that the session cannot go on: the client has failed, or errEndNotPassed.
+func download(client io.Writer, remote io.Reader, idle *limit, serverFailed func(error)) error {
 	readErr, writeErr := relay(client, remote, idle)
 	if writeErr != nil {
 		return writeErr
 	}
 	if readErr != nil {
-		failed <- struct{}{}
+		serverFailed(readErr)
 	}
-	return closeWrite(client)
+	return passEnd(client)
+}
+
+// passEnd ends the stream to one side after the other one has finished sending. Its errors match errEndNotPassed.
+func passEnd(to io.Writer) error {
+	if err := closeWrite(to); err != nil {
+		return fmt.Errorf("%w: %w", errEndNotPassed, err)
+	}
+	return nil
+}
+
+// ordinary tells whether err is a part of an ordinary end of a session. It is if a side is just not there any more,
+// or if the end of a stream cannot be passed on, whatever the reason is.
+func ordinary(err error) bool {
+	return err == nil || slices.ContainsFunc([]error{
+		errEndNotPassed,
+		io.ErrUnexpectedEOF, // no proper end, as TLS without its closing message or a part of a GSSAPI message
+		io.ErrClosedPipe,
+		net.ErrClosed,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+		syscall.ENOTCONN,
+		syscall.ETIMEDOUT, // the system has given up, the other side does not answer
+	}, func(reason error) bool { return errors.Is(err, reason) })
 }
 
 // relay copies data from src to dst until src ends or one of them fails. It returns the error of the one that

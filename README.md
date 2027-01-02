@@ -111,7 +111,7 @@ func (l externalListener) Addr() net.Addr {
 The listener is closed as soon as the expected peer is accepted. It is also closed, together with the client connection,
 when the client leaves while BIND waits: the proxy reads from the client during the wait, and `onError` gets the error
 of this read, `io.EOF` for an ordinary end. When BIND fails after its first reply for another reason, the client gets
-the second reply, and then `Handle` closes its connection.
+the second reply before its connection is closed.
 
 - A client that ends only its sending direction (TCP half-close) looks the same as one that has left. If it has sent
   nothing before, it loses BIND. It has to keep this direction open until the second reply, even if it only wants
@@ -139,10 +139,20 @@ A server may also answer and close its connection before it has read everything,
 The client then still gets everything that has arrived from the server, and after it the end of the stream. Closing
 the client connection while the client is sending would destroy the end of this answer, so the proxy goes on reading from
 the client and drops what the server does not take. The session ends when the client has finished too, at the latest
-30 seconds after the connection to the server has failed. `onError` is not called. So a session may outlive its server
+30 seconds after the connection to the server has failed. So a session may outlive its server
 by 30 seconds, unless `IdleTimeout` or the context ends it earlier. Dropped data does not count for `IdleTimeout`.
 
 If the connection to the client fails, the session ends at once.
+
+A client or a server that is just gone, for example after a reset of the connection, is an ordinary end and is not
+reported. Any other failure has cut the session off, for example a deadline that a connection sets itself or a GSSAPI
+message that cannot be decoded. `onError` gets the first such failure, on whatever side, when the session has ended.
+If the context or `IdleTimeout` ends the session before, `onError` gets only their error.
+
+### Closing the client connection
+The connection belongs to `Handle`: when `Handle` or `HandleContext` returns, it is closed, whatever has ended
+the session. A client that is refused gets its reply before. Closing the connection once more after the return does
+no harm.
 
 ### Binary Usage: SOCKS5 server proxyme
 Check [this](https://github.com/dblokhin/proxyme-server) out to use socks5 server. You can pull the ready-to-use image from [Docker Hub](https://hub.docker.com/r/dblokhin/proxyme).

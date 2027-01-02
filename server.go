@@ -24,7 +24,8 @@ const (
 // Until the client has got the agreed protection level, any non-nil error of these methods refuses it: the client gets
 // the message X'01' X'FF' of RFC 1961 and nothing after it, no other method is called, and onError of Handle gets
 // the error. An output that is too long for a message does the same. Later an error of Encode or Decode
-// fails the Write or Read of the client connection, and the client gets no message about it.
+// fails the Write or Read of the client connection: the session ends, onError gets the error, and the client gets
+// no message about it.
 type GSSAPI interface {
 	// AcceptContext accepts the next authentication token of the client, as gss_accept_sec_context() does, and is
 	// called once for each of them. An implementation keeps the context between the calls: the first one starts with
@@ -319,9 +320,12 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 	return res, nil
 }
 
-// Handle initiates and processes the SOCKS5 protocol over the given connection. User must close
-// the connection himself. Handle closes it as well when it has relayed data, when a time limit
-// has expired, or when BIND has failed or lost its client after the first reply.
+// Handle initiates and processes the SOCKS5 protocol over the given connection and closes it: when Handle returns,
+// conn is closed, whatever has ended the session. A client that is refused gets the whole reply before.
+// Handle calls Close of conn exactly once and does not report its error. The caller may close conn again after
+// the return, this disturbs nothing. If a function of Options or onError panics, conn is closed, too, and the panic
+// goes on to the caller.
+//
 // This function manages all stages of the SOCKS5 protocol, including:
 //   - Initial handshake and authentication (if required).
 //   - Handling client commands, such as CONNECT, BIND, and UDP ASSOCIATE.
@@ -345,30 +349,37 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 // run at the same time then, and also while BIND waits for its peer, see Options.Listen.
 //
 // A connection fails when writing to it fails or when reading from it fails with anything but the end of the stream.
-// None of this is reported to onError.
 //   - If the connection to the client fails, the session ends at once.
 //   - If the connection to the remote server fails, the client still gets everything that has arrived from the server,
 //     and then the end of the stream. A server may answer and close before it has read the whole request, and closing
 //     the client connection while the client is sending would destroy the end of this answer. So the proxy goes on
 //     reading from the client and drops what the server does not take. The session ends when the client has finished
 //     sending and has got the answer, at the latest 30 seconds after the failure. So it may outlive its server
-//     by this time. The end of the context and Options.IdleTimeout can end it earlier and are reported as always.
+//     by this time. The end of the context and Options.IdleTimeout can end it earlier and are reported as always,
+//     then instead of the failure.
+//
+// Clients and servers leave every day, so a side that is just gone is an ordinary end: the error of its connection
+// matches io.ErrUnexpectedEOF, io.ErrClosedPipe, net.ErrClosed or one of ECONNRESET, ECONNABORTED, EPIPE, ENOTCONN
+// and ETIMEDOUT of package syscall. Any other failure has cut the session off, for example a deadline that
+// a connection sets itself or an error of GSSAPI.Decode. The first such failure of a session, on whatever side, is
+// reported to onError, once and after both connections have been closed.
 //
 // To pass the end on to the client, conn needs a method CloseWrite() error, as *net.TCPConn has it. Without
 // the method, or if it returns an error, the session ends as soon as the remote server has finished sending or its
 // data has come to an end after a failure. A client that is still sending at this moment may lose the end of the data.
+// This is not reported to onError.
 //
 // Parameters:
 //
 //	conn - io.ReadWriteCloser: The TCP connection over which the SOCKS5 protocol is handled.
-//	       The connection should be open when passed to this function and will be managed
-//	       by the protocol until completion or an error occurs.
+//	       The connection should be open when passed to this function. It belongs to Handle from then on
+//	       and is closed when Handle returns.
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
 //	         Until relaying begins, a client that leaves between two messages of the protocol is
 //	         reported by an error that matches io.EOF, a client that leaves inside a message by
-//	         one that matches io.ErrUnexpectedEOF.
+//	         one that matches io.ErrUnexpectedEOF. While data is relayed, a side that leaves is not reported.
 //
 // Handle is HandleContext with a context that never ends.
 func (s SOCKS5) Handle(conn io.ReadWriteCloser, onError func(error)) {
@@ -378,30 +389,33 @@ func (s SOCKS5) Handle(conn io.ReadWriteCloser, onError func(error)) {
 // HandleContext does the same as Handle until ctx ends. When ctx ends, in whatever phase the session is,
 // the client connection, the remote connection and the BIND listener are closed without a further reply
 // to the client, onError is called once with an error that matches ctx.Err(), and HandleContext returns.
+// If the client connection fails at the same moment, onError gets one of the two errors.
 // If ctx has already ended, nothing is read from the client. After HandleContext has returned,
-// the end of ctx does not affect conn.
+// the end of ctx has no effect.
 //
 // conn does not need to support deadlines, but its Close must unblock a running Read and Write,
 // as Close of net.Conn does.
 func (s SOCKS5) HandleContext(ctx context.Context, conn io.ReadWriteCloser, onError func(error)) {
-	state := state{
-		opts: s,
-		ctx:  ctx,
-		conn: conn,
-	}
-
-	next, err := negotiate(&state)
-	for {
-		if next == nil && (interrupted(err) || state.stream != nil) {
-			_ = conn.Close()
-		}
+	report := func(err error) {
 		if err != nil && onError != nil {
 			onError(err)
 		}
-		if next == nil {
-			return
-		}
-
-		next, err = next(&state)
 	}
+
+	// the last error is reported after the connection has been closed
+	report(run(&state{opts: s, ctx: ctx, conn: conn}, report))
+}
+
+// run carries the session from its first message to its end and closes the client connection, also if a function of
+// the package user panics. It reports the errors on the way and returns the one that has ended the session.
+func run(state *state, report func(error)) error {
+	defer state.conn.Close() // nolint // the connection itself, authentication replaces state.conn
+
+	next, err := negotiate(state)
+	for next != nil {
+		report(err)
+		next, err = next(state)
+	}
+
+	return err
 }

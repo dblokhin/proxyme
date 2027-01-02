@@ -548,7 +548,7 @@ func Test_runConnect(t *testing.T) {
 				return ms
 			},
 			check: func(t *testing.T, _ *state, got transition, gotErr error) {
-				require.NoError(t, gotErr)
+				require.ErrorIs(t, gotErr, errUnitRead)
 				require.Nil(t, got)
 			},
 		},
