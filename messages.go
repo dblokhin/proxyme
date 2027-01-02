@@ -204,7 +204,7 @@ func (r commandReply) WriteTo(w io.Writer) (n int64, err error) {
 			return n, errInvalidAddrType
 		}
 	case domainName:
-		size := uint8(len(r.addr))
+		size := uint8(len(r.addr)) //nolint:gosec // longer names are refused above
 		if err = binary.Write(w, binary.BigEndian, size); err != nil {
 			return
 		}

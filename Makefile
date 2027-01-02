@@ -9,7 +9,7 @@ GOCLEAN = $(GO) clean
 GOTEST = $(GO) test
 GOGET = $(GO) get
 BINARY_NAME = proxyme
-GOLANGCI_LINT_VERSION := v1.60.2
+GOLANGCI_LINT_VERSION := v2.16.0
 BIN_DIR := $(shell go env GOPATH)/bin
 
 test:
@@ -25,12 +25,14 @@ lint:
 godoc:
 	$(BIN_DIR)/godoc -http :6060
 
-deps:
-	@curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(BIN_DIR) $(GOLANGCI_LINT_VERSION)
+deps-lint:
+	@curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/$(GOLANGCI_LINT_VERSION)/install.sh | sh -s -- -b $(BIN_DIR) $(GOLANGCI_LINT_VERSION)
+
+deps: deps-lint
 	@go install -v golang.org/x/tools/cmd/godoc@latest
 	@go install github.com/mattn/goveralls@latest
 
 cover:
 	goveralls
 
-.PHONY: test fmt lint godoc deps cover
+.PHONY: test fmt lint godoc deps deps-lint cover
