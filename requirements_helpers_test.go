@@ -619,6 +619,7 @@ const hangingName = "hanging.example"
 // TestMain gives all tests one resolver of the system, so that none of them needs a network or has to replace the global
 // variable while others use it. The resolver answers by the name:
 //   - peer.example and every name beneath it have the addresses systemAddresses,
+//   - two.example and every name beneath it have the addresses twoLocalAddresses,
 //   - hanging.example and every name beneath it never get an answer,
 //   - all other names do not exist.
 //
@@ -630,6 +631,8 @@ func TestMain(m *testing.M) {
 		switch {
 		case beneath(knownName):
 			return dnsAnswer{addresses: systemAddresses}
+		case beneath(twoAddressName):
+			return dnsAnswer{addresses: twoLocalAddresses}
 		case beneath(hangingName):
 			return dnsAnswer{none: true}
 		default:
@@ -647,6 +650,12 @@ func TestMain(m *testing.M) {
 const knownName = "peer.example"
 
 var systemAddresses = []net.IP{net.IPv4(10, 1, 2, 3), net.IPv4(10, 1, 2, 4), net.ParseIP("2001:db8::1")}
+
+// twoAddressName is a domain name that the resolver of TestMain knows, its addresses are twoLocalAddresses in this order.
+// The system needs no setup for the second one only on Linux.
+const twoAddressName = "two.example"
+
+var twoLocalAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 2)}
 
 // ownName returns a name beneath domain that no other test uses.
 func ownName(t *testing.T, domain string) string {
