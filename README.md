@@ -65,6 +65,21 @@ An expired limit is reported to `onError` by an error that matches `os.ErrDeadli
 socks5.HandleContext(ctx, conn, onError)
 ```
 
+### Waiting for the peer of BIND
+The listener is closed as soon as the expected peer is accepted. It is also closed, together with the client connection,
+when the client leaves while BIND waits: the proxy reads from the client during the wait, and `onError` gets the error
+of this read, `io.EOF` for an ordinary end. When BIND fails after its first reply for another reason, the client gets
+the second reply, and then `Handle` closes its connection.
+
+- A client that ends only its sending direction (TCP half-close) looks the same as one that has left. If it has sent
+  nothing before, it loses BIND. It has to keep this direction open until the second reply, even if it only wants
+  to receive.
+- A read deadline that the connection given to `Handle` sets itself, for example for each `Read`, applies to the wait
+  too. If it is shorter than the time that the peer needs, it ends BIND.
+- Data that the client sends during the wait is passed on to the peer. The proxy holds up to 64 KB of it, the rest waits
+  in the connection. After such data the proxy does not notice that the client leaves, and the wait ends at the latest
+  with `BindTimeout`.
+
 ### Finishing in one direction
 A client or a server that has finished sending (TCP half-close) still gets everything that the other side sends.
 The proxy passes the end of one direction on by the method `CloseWrite() error` of the connection, as `*net.TCPConn`

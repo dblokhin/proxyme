@@ -181,8 +181,14 @@ func pattern(size int) []byte {
 	return data
 }
 
+// endingConn is a connection that can end its sending direction.
+type endingConn interface {
+	net.Conn
+	CloseWrite() error
+}
+
 // sendAndEnd sends data and ends the sending direction. It may run in its own goroutine.
-func sendAndEnd(conn *net.TCPConn, data []byte) error {
+func sendAndEnd(conn endingConn, data []byte) error {
 	_ = conn.SetWriteDeadline(time.Now().Add(patience))
 	if _, err := conn.Write(data); err != nil {
 		return err
@@ -564,17 +570,39 @@ func gssMessage(messageType uint8, token []byte) []byte {
 }
 
 // receiveGSS reads messages from the client's end until they have brought size bytes of data.
-func (r *relayed) receiveGSS(messageType uint8, size int) []byte {
-	r.t.Helper()
+func (s *session) receiveGSS(messageType uint8, size int) []byte {
+	s.t.Helper()
 	var data []byte
 	for len(data) < size {
-		head := r.receive(4)
+		head := s.receive(4)
 		if head[0] != subnVersion || head[1] != messageType {
-			r.t.Fatalf("head of a GSSAPI message: %v", head)
+			s.t.Fatalf("head of a GSSAPI message: %v", head)
 		}
-		data = append(data, mask(r.receive(int(head[2])<<8|int(head[3])))...)
+		data = append(data, mask(s.receive(int(head[2])<<8|int(head[3])))...)
 	}
 	return data
+}
+
+// greetGSS authenticates the client by GSSAPI.
+func (s *session) greetGSS() {
+	s.t.Helper()
+	s.send(protoVersion, 1, uint8(typeGSSAPI))
+	if got := s.receive(2); !bytes.Equal(got, []byte{protoVersion, uint8(typeGSSAPI)}) {
+		s.t.Fatalf("reply to the greeting: %v", got)
+	}
+	s.send(gssMessage(gssAuthentication, []byte("token"))...)
+	s.receiveGSS(gssAuthentication, 1)
+	s.send(gssMessage(gssProtection, mask([]byte{1}))...)
+	s.receiveGSS(gssProtection, 1)
+}
+
+// sendGSSCommand sends a command with an IPv4 address after greetGSS. Each field gets a message of its own:
+// how fields may be split is not the subject of the tests that use it.
+func (s *session) sendGSSCommand(command []byte) {
+	s.t.Helper()
+	for _, field := range [][]byte{command[:1], command[1:2], command[2:3], command[3:4], command[4:8], command[8:]} {
+		s.send(gssMessage(gssEncapsulation, mask(field))...)
+	}
 }
 
 // startGSS brings a session with GSSAPI authentication to relaying after CONNECT.
@@ -582,22 +610,10 @@ func (r relaying) startGSS(t *testing.T) *relayed {
 	t.Helper()
 	r.opts.GSSAPI = func() (GSSAPI, error) { return maskGSSAPI{}, nil }
 	s := r.open(t)
-
-	s.send(protoVersion, 1, uint8(typeGSSAPI))
-	if got := s.receive(2); !bytes.Equal(got, []byte{protoVersion, uint8(typeGSSAPI)}) {
-		t.Fatalf("reply to the greeting: %v", got)
-	}
-	s.send(gssMessage(gssAuthentication, []byte("token"))...)
-	s.receiveGSS(gssAuthentication, 1)
-	s.send(gssMessage(gssProtection, mask([]byte{1}))...)
-	s.receiveGSS(gssProtection, 1)
+	s.greetGSS()
 
 	ls := listenLocal(t)
-	command := commandTo(connect, ls.Addr().(*net.TCPAddr))
-	// Each field in a message of its own: how fields may be split is not the subject here.
-	for _, field := range [][]byte{command[:1], command[1:2], command[2:3], command[3:4], command[4:8], command[8:]} {
-		s.send(gssMessage(gssEncapsulation, mask(field))...)
-	}
+	s.sendGSSCommand(commandTo(connect, ls.Addr().(*net.TCPAddr)))
 	if reply := s.receiveGSS(gssEncapsulation, 10); reply[1] != uint8(succeeded) {
 		t.Fatalf("reply to the command: %v", reply)
 	}

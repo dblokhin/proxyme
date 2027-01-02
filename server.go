@@ -142,6 +142,18 @@ type Options struct {
 	// of the system, also if Connect is specified. If it has no address, the client gets
 	// the reply X'04' (host unreachable).
 	//
+	// The listener is closed as soon as the peer is accepted, before the client gets the second reply. While BIND
+	// waits for the peer, the proxy reads from the client. If the client closes its connection, the wait ends at once:
+	// the listener and the client connection are closed, and onError of Handle gets the error of this Read, io.EOF
+	// for an ordinary end. Any other failure of the Read does the same. So a deadline that the client connection sets
+	// itself, for example for each Read, also applies to the wait and has to be longer than the peer may need.
+	//
+	// A client that ends only its sending direction looks the same as one that has closed the connection. If it has
+	// sent nothing before, it loses BIND, so it must keep this direction open until the second reply, even if it only
+	// wants to receive. Data that the client sends during the wait is passed on to the peer, up to 64 KB of it is
+	// held by the proxy until then. After such data the proxy does not notice that the client leaves, and the wait
+	// ends at the latest with BindTimeout.
+	//
 	// What Connect says about CloseWrite also holds for the connections that the listener accepts.
 	// OPTIONAL.
 	Listen func() (net.Listener, error)
@@ -160,8 +172,9 @@ type Options struct {
 
 	// BindTimeout limits how long BIND waits for the expected peer after the first reply. Connections from
 	// other addresses do not extend it. When it expires, the listener is closed and the client gets
-	// a second reply X'06' (TTL expired). If the client has named the peer by a domain name, resolving it
-	// before the first reply has a limit of the same length, and the client gets the only reply X'06'.
+	// a second reply X'06' (TTL expired), then its connection is closed. If the client has named the peer
+	// by a domain name, resolving it before the first reply has a limit of the same length, and the client gets
+	// the only reply X'06'.
 	// OPTIONAL, default DefaultBindTimeout.
 	BindTimeout time.Duration
 
@@ -268,7 +281,8 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 }
 
 // Handle initiates and processes the SOCKS5 protocol over the given connection. User must close
-// the connection himself. Handle closes it as well when it has relayed data or a time limit has expired.
+// the connection himself. Handle closes it as well when it has relayed data, when a time limit
+// has expired, or when BIND has failed or lost its client after the first reply.
 // This function manages all stages of the SOCKS5 protocol, including:
 //   - Initial handshake and authentication (if required).
 //   - Handling client commands, such as CONNECT, BIND, and UDP ASSOCIATE.
@@ -277,7 +291,8 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //
 // Each direction is relayed until its own end: when one side has finished sending, the other one gets
 // the end of the stream and can still send. The session ends when both sides have finished or when relaying
-// fails in one direction. To pass the end on to the client, conn needs a method CloseWrite() error,
+// fails in one direction. Read and Write of conn run at the same time then, and also while BIND waits for
+// its peer, see Options.Listen. To pass the end on to the client, conn needs a method CloseWrite() error,
 // as *net.TCPConn has it. Without the method, or if it returns an error, the session ends as soon as
 // the remote server has finished sending.
 //
@@ -312,7 +327,7 @@ func (s SOCKS5) HandleContext(ctx context.Context, conn io.ReadWriteCloser, onEr
 
 	next, err := negotiate(&state)
 	for {
-		if next == nil && interrupted(err) {
+		if next == nil && (interrupted(err) || state.stream != nil) {
 			_ = conn.Close()
 		}
 		if err != nil && onError != nil {
