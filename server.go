@@ -78,12 +78,24 @@ type GSSAPI interface {
 
 // Options configures the SOCKS5 protocol handler.
 //
+// AllowNoAuth, Authenticate and GSSAPI enable the authentication methods, at least one of them is required.
+// If a client offers several enabled methods, the server uses the first of them in this order, whatever the order
+// of the client is:
+//  1. GSSAPI
+//  2. username/password (Authenticate)
+//  3. no authentication (AllowNoAuth)
+//
+// There is no second try: a client that the chosen method refuses is not asked for another one.
+// A client that offers GSSAPI without being able to use it, for example without a Kerberos ticket, fails if GSSAPI
+// is enabled, also if AllowNoAuth is set.
+//
 // The fields of type time.Duration limit how long the phases of a session may last. Zero means
 // the default value, a negative value turns the limit off. An expired limit is reported to onError
 // of Handle by an error that matches os.ErrDeadlineExceeded.
 type Options struct {
 	// AllowNoAuth if set to true, enables the 'NO AUTHENTICATION REQUIRED' method,
-	// allowing clients to connect without authentication.
+	// allowing clients to connect without authentication. It lets in every client that offers this method and
+	// no other enabled one, whatever else is enabled. Leave it off to demand authentication.
 	// OPTIONAL, default disabled.
 	AllowNoAuth bool
 

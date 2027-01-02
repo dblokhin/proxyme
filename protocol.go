@@ -42,6 +42,9 @@ const (
 	typeError  authMethod = 0xff
 )
 
+// authPriority holds all methods that the server knows, the preferred one first.
+var authPriority = [...]authMethod{typeGSSAPI, typeLogin, typeNoAuth}
+
 // address types based on RFC (atyp)
 type addressType uint8
 
@@ -138,9 +141,9 @@ func initial(state *state) (transition, error) {
 
 	state.methods = msg.methods
 
-	// choose auth method
-	for _, code := range state.methods {
-		if method, ok := state.opts.auth[code]; ok {
+	// The server decides which of the offered methods is used, the order of the client's list does not matter.
+	for _, code := range authPriority {
+		if method, ok := state.opts.auth[code]; ok && slices.Contains(state.methods, code) {
 			state.method = method
 			return authenticate, nil
 		}
