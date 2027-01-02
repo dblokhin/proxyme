@@ -2,7 +2,11 @@ package proxyme
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"net"
+	"os"
+	"syscall"
 	"testing"
 )
 
@@ -175,5 +179,88 @@ func TestBind_unknownPeerAddress(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The tests of the replies to CONNECT when the default connect fails. They observe one session from outside: the client
+// gets exactly one reply, with the status that fits the reason, and onError gets one error that names the reason.
+// Source of all of them: issue #19. What determines the results is the list of errors and replies in the documentation
+// of Options.Connect.
+
+// expectConnectFails requests a CONNECT and checks the only reply and the only error.
+func expectConnectFails(t *testing.T, socks5 *SOCKS5, request []byte, status commandStatus, reason error) {
+	t.Helper()
+	s := startSession(t, socks5.Handle, clientKinds[0].wrap)
+	s.greet()
+	s.send(request...)
+	s.expectReply(status)
+	s.expectOneError(reason)
+	s.expectNoFurtherReply()
+}
+
+// CONNECT to a domain name that cannot be resolved gets the reply X'04' (host unreachable), and onError gets an error
+// that matches ErrHostUnreachable. It does not matter why there is no address: the name does not exist, the resolver
+// fails or gives up by itself, or the name has a form that no host can have.
+// Reason: the client learns that this host cannot be reached and not just that something has failed.
+// Source: issue #19 for a failure of the DNS, the other cases follow: BIND treats every failure alike (issue #8).
+func TestConnect_unresolvableName(t *testing.T) {
+	t.Run("unknown name", func(t *testing.T) {
+		answerNames(t) // the answer has no address
+		expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain("no-such-host.example"),
+			hostUnreachable, ErrHostUnreachable)
+	})
+
+	for name, failure := range map[string]error{
+		"resolver fails":              errors.New("no route to the name server"),
+		"resolver gives up by itself": os.ErrDeadlineExceeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			previous := net.DefaultResolver
+			t.Cleanup(func() { net.DefaultResolver = previous })
+			net.DefaultResolver = &net.Resolver{
+				PreferGo: true,
+				Dial:     func(context.Context, string, string) (net.Conn, error) { return nil, failure },
+			}
+			expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain("some-host.example"),
+				hostUnreachable, ErrHostUnreachable)
+		})
+	}
+
+	for _, name := range []string{"no[host", "no host", "no:host"} {
+		t.Run("malformed name "+name, func(t *testing.T) {
+			answerNames(t)
+			expectConnectFails(t, newSOCKS5(t, Options{}), connectToDomain(name), hostUnreachable, ErrHostUnreachable)
+		})
+	}
+}
+
+// If the operating system fails to connect, the reply names the reason as far as SOCKS5 has a status for it:
+//   - X'03' network unreachable, X'04' host unreachable, X'05' connection refused,
+//   - X'06' (TTL expired) if the system gives the attempt up because nobody answers (ETIMEDOUT). This is the same reply
+//     as for an expired ConnectTimeout, because the client sees the same: no answer in time.
+//   - X'01' (general failure) for any other error.
+//
+// onError gets an error that matches the corresponding one of package proxyme, or the one of the system for X'01'.
+// Reason: the client can tell its user what is wrong or decide whether another attempt makes sense.
+// Source: issue #19 for ETIMEDOUT, its status follows from issue #6. The other replies are as they were before.
+func TestConnect_failureOfSystem(t *testing.T) {
+	for _, tt := range []struct {
+		failure error
+		status  commandStatus
+		reason  error
+	}{
+		{syscall.ENETUNREACH, networkUnreachable, ErrNetworkUnreachable},
+		{syscall.EHOSTUNREACH, hostUnreachable, ErrHostUnreachable},
+		{syscall.ECONNREFUSED, connectionRefused, ErrConnectionRefused},
+		{syscall.ETIMEDOUT, ttlExpired, ErrTTLExpired},
+		{syscall.EACCES, sockFailure, syscall.EACCES},
+	} {
+		t.Run(tt.failure.Error(), func(t *testing.T) {
+			socks5 := newSOCKS5(t, Options{})
+			socks5.connect = defaultConnect(func(context.Context, string, string) (net.Conn, error) {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", tt.failure)}
+			})
+			expectConnectFails(t, socks5, commandTo(connect, tcpAddr("192.0.2.1", 80)), tt.status, tt.reason)
+		})
 	}
 }
