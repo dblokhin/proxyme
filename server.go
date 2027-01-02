@@ -129,6 +129,13 @@ type Options struct {
 	// Listen returns listener to accept incoming connections for protocol BIND operation:
 	// incoming traffic from outside to client sock.
 	// If not specified the SOCKS5 BIND operation will be rejected with notAllowed status.
+	//
+	// BIND accepts only a peer whose IP address is the one that the client has named in its request (DST.ADDR),
+	// the port is not compared. Connections from other addresses are closed, and BIND goes on waiting.
+	// A client that does not know the address sends 0.0.0.0 or ::, this turns the check off for its request.
+	// A domain name stands for all its addresses. It is resolved before Listen is called, by the resolver
+	// of the system, also if Connect is specified. If it has no address, the client gets
+	// the reply X'04' (host unreachable).
 	// OPTIONAL.
 	Listen func() (net.Listener, error)
 
@@ -144,8 +151,10 @@ type Options struct {
 	// OPTIONAL, default DefaultConnectTimeout.
 	ConnectTimeout time.Duration
 
-	// BindTimeout limits how long BIND waits for the incoming connection after the first reply.
-	// When it expires, the listener is closed and the client gets a second reply X'06' (TTL expired).
+	// BindTimeout limits how long BIND waits for the expected peer after the first reply. Connections from
+	// other addresses do not extend it. When it expires, the listener is closed and the client gets
+	// a second reply X'06' (TTL expired). If the client has named the peer by a domain name, resolving it
+	// before the first reply has a limit of the same length, and the client gets the only reply X'06'.
 	// OPTIONAL, default DefaultBindTimeout.
 	BindTimeout time.Duration
 
@@ -210,6 +219,7 @@ func New(opts Options) (*SOCKS5, error) {
 		auth:             auth,
 		listen:           opts.Listen,
 		connect:          connectFn,
+		resolve:          defaultResolve,
 		handshakeTimeout: cmp.Or(opts.HandshakeTimeout, DefaultHandshakeTimeout),
 		connectTimeout:   connectTimeout,
 		bindTimeout:      cmp.Or(opts.BindTimeout, DefaultBindTimeout),
