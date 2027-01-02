@@ -33,7 +33,8 @@ func Example() {
 
 		// Handle closes conn
 		go socks5.Handle(conn, func(err error) {
-			log.Printf("%s: %v", conn.RemoteAddr(), err)
+			// %q, because the error may contain a domain name that the client has sent, with a line break in it
+			log.Printf("%s: %q", conn.RemoteAddr(), err)
 		})
 	}
 }

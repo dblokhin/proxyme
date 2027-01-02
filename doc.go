@@ -12,4 +12,7 @@
 //
 // Options.Connect and Options.Listen replace the way the connections to the other side are made. Every phase of
 // a session has a time limit by default, see [Options].
+//
+// The functions of Options do not get the client as an argument. For rules that depend on the client call New for each
+// connection, then the functions can share what they know about it. The example RulesForEachClient does so.
 package proxyme
