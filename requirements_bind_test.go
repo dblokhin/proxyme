@@ -84,6 +84,66 @@ func expectDisconnected(t *testing.T, name string, peer *memoryConn) {
 	require.True(t, peer.other.isClosed(), "the proxy has not closed its connection to the %s", name)
 }
 
+// The first reply of BIND names the address that Addr() of the listener returns, unchanged: the IP address in the form
+// of its type, and the port. This also holds for 0.0.0.0 and ::, the client gets these zeros. The peer is accepted as
+// usual.
+// Reason: behind NAT only the owner of the listener knows where the peer can connect, and Addr() is how Options.Listen
+// says it. The proxy does not guess another address for zeros: the one at which the client has reached it is often
+// private, and some clients put the address of the proxy in place of zeros themselves.
+// Source: issue #21, that zeros are passed on was chosen by the agents.
+func TestBind_firstReplyNamesListenerAddress(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		local *net.TCPAddr // what Addr() returns
+	}
+	type mockSet struct {
+		operations *MockOperations
+		listener   *peerListener
+	}
+
+	setupMocks := func(t *testing.T, args args) mockSet {
+		ms := mockSet{NewMockOperations(gomock.NewController(t)), newPeerListener()}
+		ms.operations.EXPECT().Listen().Return(reportedListener{ms.listener, args.local}, nil)
+		return ms
+	}
+	zeros := make([]byte, net.IPv6len)
+
+	tests := map[string]struct {
+		args args
+		want []byte // the type and the IP address in the reply
+	}{
+		"external IPv4": {args{tcpAddr("203.0.113.4", 42659)}, []byte{1, 203, 0, 113, 4}},
+		"external IPv6": {args{tcpAddr("2001:db8::4", 42659)},
+			[]byte{4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4}},
+		"0.0.0.0": {args{tcpAddr("0.0.0.0", 42659)}, []byte{1, 0, 0, 0, 0}},
+		"::":      {args{tcpAddr("::", 42659)}, append([]byte{4}, zeros...)},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms := setupMocks(t, tt.args)
+				svc := &SOCKS5{
+					auth:    map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+					connect: ms.operations.Connect,
+					listen:  ms.operations.Listen,
+					resolve: ms.operations.Resolve,
+				}
+
+				expected := tcpAddr("10.1.2.3", 20)
+				s := startMemoryBind(t, svc.Handle, clientKinds[0].wrap, bindToIP(expected.IP.To4()))
+				want := append([]byte{protoVersion, uint8(succeeded), 0}, tt.want...)
+				want = append(want, 0xa6, 0xa3) // 42659
+				require.Equal(t, want, s.receive(len(want)), "the first reply")
+
+				s.expectPeer(ms.listener.dial(t, expected), expected)
+			})
+		})
+	}
+}
+
 // BIND with an IPv4 or IPv6 address: if a peer connects from this address, the client gets the second reply with
 // the address and port of the peer, then data is relayed both ways. The port in the request is not compared.
 // Reason: this is the purpose of BIND. The client names the port of the service, but the peer usually connects
