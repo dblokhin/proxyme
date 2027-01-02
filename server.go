@@ -20,25 +20,23 @@ const (
 // GSSAPI provides contract to implement GSSAPI boilerplate.
 // Proxyme refuses client if following methods return non-nil error
 type GSSAPI interface {
-	// AcceptContext accepts client gssapi token produced by gss_init_sec_context.
-	// Token is the opaque authentication token emitted by client GSS-API.
-	// When calling gss_accept_sec_context() for the first time, the
-	// context_handle argument is initially set to GSS_C_NO_CONTEXT.
+	// AcceptContext accepts the next authentication token of the client, as gss_accept_sec_context() does, and is
+	// called once for each of them. An implementation keeps the context between the calls: the first one starts with
+	// GSS_C_NO_CONTEXT. For portability, verifier_cred_handle is set to GSS_C_NO_CREDENTIAL to specify default
+	// credentials (for acceptor usage).
 	//
-	// For portability, verifier_cred_handle is set to GSS_C_NO_CREDENTIAL
-	// to specify default credentials (for acceptor usage).
+	// Only complete decides whether the client is authenticated, outputToken does not matter for this:
+	//   - true finishes the authentication (GSS_S_COMPLETE). Return it only when the client is authenticated.
+	//     AcceptContext is not called again.
+	//   - false continues it (GSS_S_CONTINUE_NEEDED). AcceptContext is called again with the next token of the client,
+	//     also if outputToken is empty. The number of calls has no limit, but Options.HandshakeTimeout limits the time.
 	//
-	// If gss_accept_sec_context returns GssContinueNeeded, the server
-	// should return the generated output_token to the client, and
-	// subsequently pass the resulting client supplied token to another call
-	// to gss_accept_sec_context.
+	// In both cases the client gets outputToken. If it is empty, the client gets a token of zero length.
 	//
-	// If gss_accept_sec_context returns GssSComplete, then, if an
-	// output_token is returned, the server should return it to the client.
+	// A non-nil err refuses the client, and the other results are ignored.
 	//
-	// If no token is returned, a zero length token should be sent by the
-	// server to signal to the client that it is ready to receive the
-	// client's request.
+	// The other methods of GSSAPI are called only after complete has been true.
+	//
 	// token (input/output) must be less than 2^16 bytes
 	AcceptContext(token []byte) (complete bool, outputToken []byte, err error)
 
