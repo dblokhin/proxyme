@@ -2,6 +2,7 @@ package proxyme
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,9 +14,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 // Helpers that the requirement tests of several topics use. The tests of one topic are in requirements_<topic>_test.go,
@@ -40,13 +44,16 @@ var clientKinds = []struct {
 // A deadline that somebody else has set on it is lost.
 type ownDeadlineConn struct{ net.Conn }
 
+// ownDeadline is longer than anything that a test waits for on the fake clock, so it never ends a session itself.
+const ownDeadline = 1000 * time.Hour
+
 func (c ownDeadlineConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(time.Hour))
+	_ = c.Conn.SetReadDeadline(time.Now().Add(ownDeadline))
 	return c.Conn.Read(p)
 }
 
 func (c ownDeadlineConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(time.Hour))
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(ownDeadline))
 	return c.Conn.Write(p)
 }
 
@@ -173,6 +180,240 @@ func expectAfter(t *testing.T, d time.Duration, event func()) {
 	if passed := time.Since(start); passed != d {
 		t.Fatalf("it took %v, want exactly %v", passed, d)
 	}
+}
+
+// relayCommands are the commands after which a session relays data.
+var relayCommands = map[string]commandType{"CONNECT": connect, "BIND": bind}
+
+// remoteSide is what a command connects the client with: the remote server of CONNECT or the peer of BIND. The fields
+// delay, slowClient and wrap are to be set before the session starts.
+type remoteSide struct {
+	operations *MockOperations // only what the command needs may be called, and only once
+	command    commandType
+	delay      time.Duration           // how long connect takes, or how long the peer needs after the first reply
+	slowClient time.Duration           // how long the client waits before it takes each reply
+	wrap       func(net.Conn) net.Conn // wraps the end of the proxy
+	listener   *peerListener           // the one of BIND in memory
+
+	proxy  net.Conn          // the end of the proxy without wrap, over TCP to be read after the return of Handle
+	arrive func() endingConn // waits for the delay, for BIND it connects the peer; returns the end of the remote side
+}
+
+// newRemoteSide gives a remote side in memory. If command is 0, none of the operations may be called.
+func newRemoteSide(t *testing.T, command commandType) *remoteSide {
+	t.Helper()
+	end, proxy := newMemoryConn(t, localPeer, tcpAddr("192.0.2.1", 1081))
+	r := &remoteSide{
+		operations: NewMockOperations(gomock.NewController(t)),
+		command:    command,
+		wrap:       func(c net.Conn) net.Conn { return c },
+		proxy:      proxy,
+	}
+
+	switch command {
+	case connect:
+		t.Cleanup(func() { time.Sleep(r.delay) }) // connect may still run if the test has given up
+		r.operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, int, []byte, int) (net.Conn, error) {
+				time.Sleep(r.delay)
+				return r.wrap(proxy), nil
+			})
+		r.arrive = func() endingConn {
+			time.Sleep(r.delay)
+			return end
+		}
+	case bind:
+		r.listener = newPeerListener()
+		t.Cleanup(func() { _ = r.listener.Close() }) // ends the wait of a session that the test has given up
+		r.operations.EXPECT().Listen().Return(r.listener, nil)
+		r.arrive = func() endingConn {
+			time.Sleep(r.delay)
+			r.listener.incoming <- r.wrap(proxy)
+			return end
+		}
+	}
+	return r
+}
+
+// newTCPRemoteSide gives a remote side with a real connection. It has no delay.
+func newTCPRemoteSide(t *testing.T, command commandType) *remoteSide {
+	t.Helper()
+	ls := listenLocal(t)
+	dial := func() (net.Conn, error) { return net.Dial("tcp", ls.Addr().String()) }
+	r := &remoteSide{
+		operations: NewMockOperations(gomock.NewController(t)),
+		command:    command,
+		wrap:       func(c net.Conn) net.Conn { return c },
+	}
+	hold := func(c net.Conn) net.Conn {
+		r.proxy = c
+		return r.wrap(c)
+	}
+
+	switch command {
+	case connect:
+		r.operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, int, []byte, int) (net.Conn, error) {
+				conn, err := dial()
+				if err != nil {
+					return nil, err
+				}
+				return hold(conn), nil
+			})
+		r.arrive = func() endingConn { return accept(t, ls).(endingConn) }
+	case bind:
+		r.operations.EXPECT().Listen().Return(wrapListener{ls, hold}, nil)
+		r.arrive = func() endingConn {
+			peer, err := dial()
+			require.NoError(t, err, "dial the BIND address")
+			t.Cleanup(func() { _ = peer.Close() })
+			return peer.(endingConn)
+		}
+	}
+	return r
+}
+
+// relay brings a greeted session to relaying by the command and returns the end of the remote side.
+func (r *remoteSide) relay(s *session) endingConn {
+	s.t.Helper()
+	s.send(commandTo(r.command, localPeer)...)
+	if r.command == bind {
+		time.Sleep(r.slowClient)
+		s.expectReply(succeeded)
+	}
+	end := r.arrive()
+	time.Sleep(r.slowClient)
+	s.expectReply(succeeded)
+	return end
+}
+
+// tunnel describes a session that relays data. The zero values are the defaults.
+type tunnel struct {
+	command     commandType                       // connect or bind
+	overTCP     bool                              // the connections are real ones, otherwise they are in memory
+	ctx         context.Context                   // default: never ends
+	idleTimeout time.Duration                     // default DefaultIdleTimeout, negative: off
+	gss         bool                              // the client authenticates by GSSAPI
+	client      func(net.Conn) io.ReadWriteCloser // wraps the proxy's end of the connection to the client
+	server      func(net.Conn) net.Conn           // wraps the proxy's end of the connection to the remote side
+}
+
+// openTunnel is such a session while it relays. With GSSAPI its client speaks through a gssClient.
+type openTunnel struct {
+	*session
+	server    endingConn // the end of the remote side
+	stillOpen []string   // what the proxy has not closed when Handle returned, to be read after that
+}
+
+// tunnels are the sessions after CONNECT and BIND, with the idle limit and without it. Without it the library may relay
+// real TCP connections in another way.
+func tunnels(overTCP bool) map[string]tunnel {
+	res := make(map[string]tunnel)
+	for name, command := range relayCommands {
+		res[name+", idle limit"] = tunnel{command: command, overTCP: overTCP}
+		res[name+", no idle limit"] = tunnel{command: command, overTCP: overTCP, idleTimeout: -1}
+	}
+	return res
+}
+
+// run runs a subtest in parallel, in a bubble of its own if the connections are in memory.
+func (o tunnel) run(t *testing.T, name string, test func(t *testing.T, o tunnel)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		t.Parallel()
+		if o.overTCP {
+			test(t, o)
+			return
+		}
+		synctest.Test(t, func(t *testing.T) { test(t, o) })
+	})
+}
+
+// open starts the session and brings it to relaying.
+func (o tunnel) open(t *testing.T) *openTunnel {
+	t.Helper()
+	newSide, start := newRemoteSide, startMemorySession
+	if o.overTCP {
+		newSide, start = newTCPRemoteSide, startSession
+	}
+	remote := newSide(t, o.command)
+	if o.server != nil {
+		remote.wrap = o.server
+	}
+	svc := &SOCKS5{
+		auth:             map[authMethod]authHandler{typeNoAuth: &noAuth{}},
+		connect:          remote.operations.Connect,
+		listen:           remote.operations.Listen,
+		resolve:          remote.operations.Resolve,
+		handshakeTimeout: DefaultHandshakeTimeout,
+		connectTimeout:   DefaultConnectTimeout,
+		bindTimeout:      DefaultBindTimeout,
+		idleTimeout:      cmp.Or(o.idleTimeout, DefaultIdleTimeout),
+	}
+	if o.gss {
+		svc.auth = map[authMethod]authHandler{
+			typeGSSAPI: &gssapiAuth{gssapi: func() (GSSAPI, error) { return maskGSSAPI{}, nil }},
+		}
+	}
+
+	var held net.Conn // the proxy's end of the connection to the client
+	res := &openTunnel{}
+	serve := func(conn io.ReadWriteCloser, onError func(error)) {
+		svc.HandleContext(cmp.Or(o.ctx, context.Background()), conn, onError)
+		if !closedByHolder(held) {
+			res.stillOpen = append(res.stillOpen, "client")
+		}
+		if !closedByHolder(remote.proxy) {
+			res.stillOpen = append(res.stillOpen, "remote side")
+		}
+	}
+	res.session = start(t, serve, func(conn net.Conn) io.ReadWriteCloser {
+		held = conn
+		if o.client != nil {
+			return o.client(conn)
+		}
+		return conn
+	})
+
+	if o.gss {
+		res.greetGSS()
+		res.client = &gssClient{Conn: res.client}
+	} else {
+		res.greet()
+	}
+	res.server = remote.relay(res.session)
+	return res
+}
+
+// closedByHolder tells whether the holder of this end of a connection, real or in memory, has closed it.
+func closedByHolder(conn net.Conn) bool {
+	if memory, ok := conn.(*memoryConn); ok {
+		return memory.isClosed()
+	}
+	return errors.Is(conn.SetDeadline(time.Time{}), net.ErrClosed)
+}
+
+// ends returns the end that finishes sending and the other one.
+func (o *openTunnel) ends(clientFirst bool) (first, second endingConn) {
+	if clientFirst {
+		return o.client.(endingConn), o.server
+	}
+	return o.server, o.client.(endingConn)
+}
+
+// expectReleased checks that Handle has returned after it has closed both connections, and gives the errors that onError
+// has got.
+func (o *openTunnel) expectReleased() []error {
+	o.t.Helper()
+	errs := o.expectReturn()
+	require.Empty(o.t, o.stillOpen, "connections that were still open when Handle returned, onError got %q", errs)
+	return errs
+}
+
+// expectFinished is expectReleased for a session that has not failed.
+func (o *openTunnel) expectFinished() {
+	o.t.Helper()
+	require.Empty(o.t, o.expectReleased(), "onError was called")
 }
 
 func runSession(t *testing.T, serve serveFunc, client, proxy net.Conn,
@@ -398,31 +639,8 @@ func newSOCKS5(t *testing.T, opts Options) *SOCKS5 {
 	return socks5
 }
 
-// hangingName is a domain name whose resolution does not end while hangResolver is in effect.
+// hangingName is a domain name whose resolution does not end, because the resolver of TestMain gives no answer.
 const hangingName = "hanging.example"
-
-// hangResolver lets every name resolution of the default resolver hang until its context ends.
-// It replaces a global variable, so a test that calls it must not run in parallel with other tests.
-// The returned channel gets a value when a resolution has started.
-func hangResolver(t *testing.T) <-chan struct{} {
-	t.Helper()
-	started := make(chan struct{}, 1)
-	previous := net.DefaultResolver
-	t.Cleanup(func() { net.DefaultResolver = previous })
-
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-	}
-	return started
-}
 
 // TestMain gives all tests one resolver of the system, so that none of them needs a network or has to replace the global
 // variable while others use it. The resolver answers by the name:
@@ -611,17 +829,13 @@ type peerListener struct {
 	incoming chan net.Conn
 	closed   chan struct{}
 	close    sync.Once
-	calls    atomic.Int32 // of Options.Listen
 }
 
 func newPeerListener() *peerListener {
 	return &peerListener{incoming: make(chan net.Conn, 1000), closed: make(chan struct{})}
 }
 
-func (l *peerListener) listen() (net.Listener, error) {
-	l.calls.Add(1)
-	return l, nil
-}
+func (l *peerListener) listen() (net.Listener, error) { return l, nil }
 
 func (l *peerListener) Accept() (net.Conn, error) {
 	select {
@@ -665,13 +879,6 @@ func (l *peerListener) dial(t *testing.T, from net.Addr) *memoryConn {
 	peer, proxy := newMemoryConn(t, from, l.Addr())
 	l.incoming <- proxy
 	return peer
-}
-
-func (l *peerListener) expectNotCalled(t *testing.T) {
-	t.Helper()
-	if calls := l.calls.Load(); calls != 0 {
-		t.Errorf("Listen was called %d times, want none", calls)
-	}
 }
 
 func tcpAddr(ip string, port int) *net.TCPAddr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: port} }
@@ -761,6 +968,21 @@ func expectStream(t *testing.T, conn net.Conn, want []byte) {
 	}
 }
 
+// passOn sends data from one end, finishes sending there, and checks that the other end gets all of it and then the end.
+func passOn(t *testing.T, from, to endingConn, data []byte) {
+	t.Helper()
+	sent := make(chan error, 1)
+	go func() { sent <- sendAndEnd(from, data) }()
+	expectStream(t, to, data)
+	require.NoError(t, <-sent, "send")
+}
+
+// expectSame checks received data that is too long to be printed.
+func expectSame(t *testing.T, got, want []byte) {
+	t.Helper()
+	require.True(t, bytes.Equal(got, want), "got %d bytes that differ from the %d sent ones", len(got), len(want))
+}
+
 // pattern returns data in which a lost, doubled or moved portion is visible.
 func pattern(size int) []byte {
 	data := make([]byte, size)
@@ -789,13 +1011,11 @@ func reset(conn *net.TCPConn) {
 	_ = conn.Close()
 }
 
-// relaying describes a session that relays data. The zero values are the defaults.
+// relaying describes a session over real TCP that relays data. The zero values are the defaults.
 type relaying struct {
 	command commandType
-	ctx     context.Context
 	opts    Options
-	client  func(net.Conn) io.ReadWriteCloser // wraps the connection to the client
-	server  func(net.Conn) net.Conn           // wraps the connection to the remote server
+	server  func(net.Conn) net.Conn // wraps the connection to the remote server
 }
 
 // relayed is a session with the remote end and the two connections that the proxy holds.
@@ -846,35 +1066,11 @@ func (r relaying) open(t *testing.T) *relayed {
 		return wrapListener{ls, holdServer}, nil
 	}
 
-	ctx := r.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	res.session = startSession(t, with(ctx, newSOCKS5(t, r.opts)), func(conn net.Conn) io.ReadWriteCloser {
+	res.session = startSession(t, newSOCKS5(t, r.opts).Handle, func(conn net.Conn) io.ReadWriteCloser {
 		res.held.client = conn
-		if r.client != nil {
-			return r.client(conn)
-		}
 		return conn
 	})
 	return res
-}
-
-// start brings the session to relaying.
-func (r relaying) start(t *testing.T) *relayed {
-	t.Helper()
-	res := r.open(t)
-	res.greet()
-	res.server = res.relay(r.command).(*net.TCPConn)
-	return res
-}
-
-// ends returns the end that finishes sending and the other one.
-func (r *relayed) ends(clientFirst bool) (first, second *net.TCPConn) {
-	if clientFirst {
-		return r.client.(*net.TCPConn), r.server
-	}
-	return r.server, r.client.(*net.TCPConn)
 }
 
 // expectHeldClosed checks that Handle has returned and that the proxy has closed both connections.
@@ -1018,111 +1214,59 @@ type waitKind struct {
 	gss  bool // the client authenticates by GSSAPI
 }
 
-// bindWait describes a session in which BIND waits for its peer. The zero values are the defaults.
+// bindWait describes a session over real TCP in which BIND waits for its peer.
 type bindWait struct {
-	kind       waitKind
-	opts       Options                 // Listen: a TCP listener on the local host
-	command    []byte                  // BIND for localPeer
-	with       []byte                  // data that the client sends right after the command, before the first reply
-	thenEnd    bool                    // the client finishes sending right after this
-	unbuffered bool                    // a write of the proxy to the client waits until the client reads
-	conn       func(net.Conn) net.Conn // wraps the proxy's end of the client connection, beneath kind.wrap
-	accepted   func(net.Conn) net.Conn // wraps the connections that the default listener accepts
+	kind waitKind
 }
 
 // waiting is such a session after the first reply.
 type waiting struct {
 	*session
-	listener       net.Listener // the default one, nil if the test has its own
-	raw            net.Conn     // the client's end without GSSAPI
-	closedAtReturn bool         // the client connection was closed when Handle returned, to be read after that
+	listener       net.Listener
+	raw            net.Conn // the client's end without GSSAPI
+	closedAtReturn bool     // the client connection was closed when Handle returned, to be read after that
 }
 
 func (b bindWait) start(t *testing.T) *waiting {
 	t.Helper()
 	w := &waiting{}
 
-	if b.opts.Listen == nil {
-		b.opts.Listen, w.listener = listenOnce(t)
-		if b.accepted != nil {
-			ls := wrapListener{w.listener, b.accepted}
-			b.opts.Listen = func() (net.Listener, error) { return ls, nil }
-		}
+	var opts Options
+	opts.Listen, w.listener = listenOnce(t)
+	if b.kind.gss {
+		opts.GSSAPI = func() (GSSAPI, error) { return maskGSSAPI{}, nil }
 	}
-	if b.kind.gss && b.opts.GSSAPI == nil {
-		b.opts.GSSAPI = func() (GSSAPI, error) { return maskGSSAPI{}, nil }
-	}
-	if b.command == nil {
-		b.command = commandTo(bind, localPeer)
-	}
-
-	socks5 := newSOCKS5(t, b.opts)
+	socks5 := newSOCKS5(t, opts)
 	held := make(chan net.Conn, 1)
 	serve := func(conn io.ReadWriteCloser, onError func(error)) {
 		socks5.Handle(conn, onError)
 		w.closedAtReturn = (<-held).SetDeadline(time.Time{}) != nil
 	}
-	wrap := func(conn net.Conn) io.ReadWriteCloser {
+	w.session = startSession(t, serve, func(conn net.Conn) io.ReadWriteCloser {
 		held <- conn
-		if b.conn != nil {
-			conn = b.conn(conn)
-		}
 		return b.kind.wrap(conn)
-	}
-	startAny := startSession
-	if b.unbuffered {
-		startAny = startUnbufferedSession
-	}
-	w.session = startAny(t, serve, wrap)
+	})
 	w.raw = w.client
 
 	if b.kind.gss {
 		w.greetGSS()
-		w.sendGSSCommand(b.command)
 		w.client = &gssClient{Conn: w.raw}
 	} else {
 		w.greet()
-		w.send(b.command...)
 	}
-	if len(b.with) > 0 {
-		w.send(b.with...)
-	}
-	if b.thenEnd {
-		w.finish()
-	}
+	w.send(commandTo(bind, localPeer)...)
 	w.expectReply(succeeded)
 	return w
 }
 
-// finish ends the sending direction of the client.
-func (w *waiting) finish() {
-	w.t.Helper()
-	if err := w.client.(endingConn).CloseWrite(); err != nil {
-		w.t.Fatalf("close write: %v", err)
-	}
-}
-
-// connect lets the expected peer connect to the default listener.
-func (w *waiting) connect() *net.TCPConn {
-	w.t.Helper()
-	peer, err := net.Dial("tcp", w.listener.Addr().String())
-	if err != nil {
-		w.t.Fatalf("dial the BIND address: %v", err)
-	}
-	w.t.Cleanup(func() { _ = peer.Close() })
-	return peer.(*net.TCPConn)
-}
-
-// expectReleased checks that Handle has returned after it has closed the client connection and the default listener.
+// expectReleased checks that Handle has returned after it has closed the client connection and the listener.
 func (w *waiting) expectReleased() []error {
 	w.t.Helper()
 	errs := w.expectReturn()
 	if !w.closedAtReturn {
 		w.t.Errorf("the client connection was still open when Handle returned, onError got %q", errs)
 	}
-	if w.listener != nil {
-		expectListenerClosed(w.t, w.listener)
-	}
+	expectListenerClosed(w.t, w.listener)
 	return errs
 }
 
