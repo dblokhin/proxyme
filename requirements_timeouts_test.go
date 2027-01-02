@@ -403,7 +403,7 @@ func TestIdleTimeout_countsFromWhenPortionIsTaken(t *testing.T) {
 	}
 }
 
-// The wait for a client that does not take a reply to its command is limited by HandshakeTimeout, counted from
+// The wait for a client that does not take a reply that reports success is limited by HandshakeTimeout, counted from
 // the start of the reply. Then the client connection is closed, and Handle returns.
 // Reason: otherwise one unlimited wait would remain.
 // Source: chosen by the agents in issue #6.
@@ -411,7 +411,6 @@ func TestHandshakeTimeout_limitsWaitForClientToTakeReply(t *testing.T) {
 	t.Parallel()
 
 	const delay = 20 * time.Second // before the reply that the client does not take, it does not count for the limit
-	errRefused := errors.New("refused by the test")
 
 	type args struct {
 		command commandType
@@ -440,19 +439,6 @@ func TestHandshakeTimeout_limitsWaitForClientToTakeReply(t *testing.T) {
 		want       []error // what onError gets
 	}{
 		"CONNECT, success": {args{command: connect}, arrives, []error{os.ErrDeadlineExceeded}},
-		"CONNECT, failure": {
-			args: args{command: connect},
-			setupMocks: func(t *testing.T, _ args) mockSet {
-				operations := NewMockOperations(gomock.NewController(t))
-				operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-					DoAndReturn(func(context.Context, int, []byte, int) (net.Conn, error) {
-						time.Sleep(delay)
-						return nil, errRefused
-					})
-				return mockSet{operations, func(*session) { time.Sleep(delay) }}
-			},
-			want: []error{errRefused, os.ErrDeadlineExceeded},
-		},
 		"BIND, first reply": {
 			args: args{command: bind},
 			setupMocks: func(t *testing.T, _ args) mockSet {

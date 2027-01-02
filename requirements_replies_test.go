@@ -542,11 +542,15 @@ func TestRefusedCommand_reservedByte(t *testing.T) {
 //   - X'07' (command not supported) if it is UDP ASSOCIATE or unknown,
 //   - X'02' (not allowed) if it is BIND and Options.Listen is not set.
 //
-// It does not matter which address and port it names, also port 0 and an empty domain name. onError gets one error for
-// an unknown command and none for the other two.
+// It does not matter which address and port it names, also port 0 and an empty domain name. No name is resolved.
 // Reason: where a command leads does not matter if it is not offered. RFC 1928 lets a client of UDP ASSOCIATE send zeros
 // if it does not know its address yet.
 // Source: X'07' follows, X'02' for every address was chosen by the agents.
+//
+// onError gets one error: for BIND one that matches ErrNotAllowed, for UDP ASSOCIATE the same as for an unknown command.
+// Reason: a refusal that is hidden cannot be found in the log, and an unwanted line can be dropped. For the owner of
+// the server BIND without Options.Listen is the same as ErrNotAllowed from Options.Listen.
+// Source: owner, issue #43.
 func TestRefusedCommand_notOffered(t *testing.T) {
 	t.Parallel()
 
@@ -560,11 +564,11 @@ func TestRefusedCommand_notOffered(t *testing.T) {
 	tests := map[string]struct {
 		args   args
 		status commandStatus
-		errs   int // calls of onError
+		want   error
 	}{
-		"UDP ASSOCIATE":       {args{[]commandType{udpAssoc}}, notSupported, 0},
-		"BIND without Listen": {args{[]commandType{bind}}, notAllowed, 0},
-		"unknown command":     {args{unknownCommands}, notSupported, 1},
+		"UDP ASSOCIATE":       {args{[]commandType{udpAssoc}}, notSupported, errUnsupportedCommand},
+		"BIND without Listen": {args{[]commandType{bind}}, notAllowed, ErrNotAllowed},
+		"unknown command":     {args{unknownCommands}, notSupported, errUnsupportedCommand},
 	}
 	setupMocks := func(t *testing.T) mockSet { return mockSet{uncalled(t)} }
 
@@ -580,7 +584,8 @@ func TestRefusedCommand_notOffered(t *testing.T) {
 							return &SOCKS5{connect: ms.operations.Connect, resolve: ms.operations.Resolve}
 						}, func(t *testing.T, got refusal) {
 							require.Equal(t, append([]byte{5, byte(tt.status), 0}, to...), got.reply)
-							require.Len(t, got.errs, tt.errs)
+							require.Len(t, got.errs, 1)
+							require.ErrorIs(t, got.errs[0], tt.want)
 						})
 					})
 				}

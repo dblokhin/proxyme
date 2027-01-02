@@ -641,7 +641,7 @@ func endingsAfterCommand() map[string]endingTest {
 		"context ends BIND":     waiting(0, func(_ *session, stop func()) { stop() }),
 		"client leaves a reply": halfAnswered(endsAfterRefusedConnect, localPeer, 0, func(s *session) { _ = s.client.Close() }),
 		"client does not take a reply that reports a failure": halfAnswered(endsAfterRefusedConnect, localPeer,
-			DefaultHandshakeTimeout, stays),
+			limitOfRefusal, stays),
 		"client does not take a reply that reports success": halfAnswered(endsAfterConnect, namedPeer,
 			DefaultHandshakeTimeout, stays),
 	}
@@ -753,13 +753,17 @@ func TestClientConnection_closedHoweverSessionEnds(t *testing.T) {
 	}
 }
 
-// A client that is refused gets the whole reply, also if it takes the reply slowly, and then the end of the stream. This
-// is so for a refused login, a refused command, and a CONNECT or BIND that fails.
+// A client that is refused gets the whole reply, also if it takes the reply slowly but within 10 seconds, and then the end
+// of the stream. This is so for a refused login, a refused command, and a CONNECT or BIND that fails.
 // Reason: the reply names the reason. RFC 1928 (section 6) demands closing shortly after a reply that reports a failure.
 //
-// onError is called once if the login is refused or the command fails, and not at all for UDP ASSOCIATE, which
-// the proxy does not offer.
-// Reason: closing the connection changes nothing about what is reported.
+// "Gets" means that the whole reply has been handed to the connection before it is closed. This does not guarantee
+// the delivery: a client that has sent data which the proxy has not read may lose the reply on a real network.
+//
+// onError is called once, whatever is refused.
+// Reason: closing the connection changes nothing about what is reported, and a refusal that is hidden cannot be found in
+// the log.
+// Source: owner, issue #43.
 func TestClientConnection_refusedClientGetsWholeReply(t *testing.T) {
 	t.Parallel()
 
@@ -767,7 +771,6 @@ func TestClientConnection_refusedClientGetsWholeReply(t *testing.T) {
 		before  []exchange
 		request []byte
 		reply   []byte
-		errs    int // calls of onError
 	}
 	type mockSet struct {
 		operations *MockOperations
@@ -786,23 +789,23 @@ func TestClientConnection_refusedClientGetsWholeReply(t *testing.T) {
 	}
 
 	tests := map[string]test{
-		"no acceptable method": {args{nil, []byte{5, 1, 0x80}, []byte{5, 0xff}, 1}, nothing},
+		"no acceptable method": {args{nil, []byte{5, 1, 0x80}, []byte{5, 0xff}}, nothing},
 		"password denied": {
-			args{passwordLogin.exchanges[:1], credentials("user", "wrong"), []byte{1, 0xff}, 1}, nothing,
+			args{passwordLogin.exchanges[:1], credentials("user", "wrong"), []byte{1, 0xff}}, nothing,
 		},
 		"GSSAPI refused": {
-			args{gssLogin.exchanges[:1], gssMessage(gssProtection, []byte("token")), []byte{1, 0xff}, 1}, nothing,
+			args{gssLogin.exchanges[:1], gssMessage(gssProtection, []byte("token")), []byte{1, 0xff}}, nothing,
 		},
 	}
 	for _, l := range allLogins {
-		add := func(name string, command []byte, status commandStatus, errs int, setupMocks func(t *testing.T) mockSet) {
+		add := func(name string, command []byte, status commandStatus, setupMocks func(t *testing.T) mockSet) {
 			tests[name+", "+l.name] = test{
-				args{l.exchanges, l.pack(command), l.pack(failed(command, status)), errs}, setupMocks,
+				args{l.exchanges, l.pack(command), l.pack(failed(command, status))}, setupMocks,
 			}
 		}
-		add("command not supported", commandTo(udpAssoc, localPeer), notSupported, 0, nothing)
-		add("CONNECT fails", commandTo(connect, localPeer), connectionRefused, 1, fails)
-		add("BIND fails", commandTo(bind, localPeer), sockFailure, 1, fails)
+		add("command not supported", commandTo(udpAssoc, localPeer), notSupported, nothing)
+		add("CONNECT fails", commandTo(connect, localPeer), connectionRefused, fails)
+		add("BIND fails", commandTo(bind, localPeer), sockFailure, fails)
 	}
 
 	for name, tt := range tests {
@@ -822,14 +825,14 @@ func TestClientConnection_refusedClientGetsWholeReply(t *testing.T) {
 				s.run(tt.args.before)
 				s.send(tt.args.request...)
 				var got []byte
-				for range tt.args.reply {
-					time.Sleep(time.Second)
+				for range tt.args.reply { // 14 bytes at most, with GSSAPI
+					time.Sleep(500 * time.Millisecond)
 					got = append(got, s.receive(1)...)
 				}
 				require.Equal(t, tt.args.reply, got)
 				expectAfter(t, 0, func() {
 					expectStream(t, s.client, nil)
-					require.Len(t, s.expectReturn(), tt.args.errs, "calls of onError")
+					require.Len(t, s.expectReturn(), 1, "calls of onError")
 				})
 			})
 		})
