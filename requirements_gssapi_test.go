@@ -461,7 +461,7 @@ func TestGSSRead_commandInAnyMessages(t *testing.T) {
 				s.sendMessages(parts...)
 				s.expectReply(hostUnreachable)
 				if got, want := <-got, (target{int(tt.addrType), port, string(tt.addr)}); got != want {
-					t.Errorf("connect to %q, want %q", got, want)
+					t.Errorf("connect to %+v, want %+v", got, want)
 				}
 			})
 		}

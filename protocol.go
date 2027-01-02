@@ -22,7 +22,9 @@ var (
 	ErrConnectionRefused  = errors.New("connection refused")
 	ErrTTLExpired         = errors.New("ttl expired")
 
-	errUnknownAddr = errors.New("no tcp address with a valid ip")
+	errRejectedMethods    = errors.New("rejected authenticate methods")
+	errUnsupportedCommand = errors.New("unsupported command")
+	errUnknownAddr        = errors.New("no tcp address with a valid ip")
 )
 
 // as defined http://www.ietf.org/rfc/rfc1928.txt
@@ -167,7 +169,7 @@ func failAuth(state *state) (transition, error) {
 	}
 
 	// stop
-	return nil, fmt.Errorf("rejected authenticate methods: %v", state.methods)
+	return nil, fmt.Errorf("%w: %v", errRejectedMethods, state.methods)
 }
 
 func authenticate(state *state) (transition, error) {
@@ -218,7 +220,7 @@ func getCommand(state *state) (transition, error) {
 		return runUDPAssoc, nil
 
 	default:
-		return reject(state, notSupported, fmt.Errorf("unsupported command: %d", msg.commandType))
+		return reject(state, notSupported, fmt.Errorf("%w: %d", errUnsupportedCommand, msg.commandType))
 	}
 }
 

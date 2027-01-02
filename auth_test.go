@@ -1,309 +1,132 @@
 package proxyme
 
 import (
-	"bytes"
 	"errors"
-	"fmt"
 	"io"
-	"net"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 func Test_noAuth_method(t *testing.T) {
-	tests := []struct {
-		name string
-		want authMethod
-	}{
-		{
-			name: "common",
-			want: 0, // rfc1928 noauth method
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := noAuth{}
-			if got := a.method(); got != tt.want {
-				t.Errorf("method() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+	t.Parallel()
+	require.Equal(t, authMethod(0), noAuth{}.method()) // rfc1928 noauth method
 }
 
 func Test_noAuth_auth(t *testing.T) {
-	conn := &net.TCPConn{}
-	type args struct {
-		conn io.ReadWriteCloser
-	}
-	tests := []struct {
-		name    string
-		args    args
-		want    io.ReadWriteCloser
-		wantErr bool
-	}{
-		{
-			name: "common",
-			args: args{
-				conn: conn,
-			},
-			want:    conn,
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := noAuth{}
-			got, err := a.auth(tt.args.conn)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("auth() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("auth() got = %v, want %v", got, tt.want)
-			}
-		})
-	}
+	t.Parallel()
+	conn := NewMockConn(gomock.NewController(t)) // neither read nor written
+
+	got, err := noAuth{}.auth(conn)
+	require.NoError(t, err)
+	require.Same(t, conn, got)
 }
 
 func Test_usernameAuth_method(t *testing.T) {
-	type fields struct {
-		authenticator func(user, pass []byte) error
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		want   authMethod
-	}{
-		{
-			name:   "common",
-			fields: fields{},
-			want:   2, // rfc1928 username/password method
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := usernameAuth{
-				authenticator: tt.fields.authenticator,
-			}
-			if got := a.method(); got != tt.want {
-				t.Errorf("method() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+	t.Parallel()
+	require.Equal(t, authMethod(2), usernameAuth{}.method()) // rfc1928 username/password method
 }
 
 func Test_usernameAuth_auth(t *testing.T) {
-	username := []byte("xxx")
-	password := []byte("yyy")
-	validPayload := []byte{subnVersion, byte(len(username)), username[0], username[1], username[2],
-		byte(len(password)), password[0], password[1], password[2]}
-	invalidPayload := []byte{subnVersion + 3, byte(len(username)), username[0], username[1], username[2],
-		byte(len(password)), password[0], password[1], password[2]}
-	succeedReply := bytes.NewBuffer([]byte{0x01, 0x00})
-	deniedReply := bytes.NewBuffer([]byte{0x01, 0xFF})
+	t.Parallel()
 
-	type fields struct {
-		authenticator func(user, pass []byte) error
-	}
 	type args struct {
-		conn io.ReadWriteCloser
+		verdict error // of the authenticator
 	}
-	tests := []struct {
-		name   string
-		fields fields
-		args   args
-		check  func(orig, hijacked io.ReadWriteCloser, err error) error
+	type mockSet struct {
+		conn *MockConn
+	}
+	const username, password = "xxx", "yyy"
+	request := credentials(username, password)
+	errDenied := errors.New("invalid login/pass")
+
+	// answers makes the client send the request and expect the reply.
+	answers := func(request, reply []byte) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ms := mockSet{NewMockConn(gomock.NewController(t))}
+			expectData(ms.conn, request)
+			ms.conn.EXPECT().Write(reply).Return(len(reply), nil)
+			return ms
+		}
+	}
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, asked int, gotErr error)
 	}{
-		{
-			name: "common valid",
-			fields: fields{
-				authenticator: func(user, pass []byte) error {
-					// any is valid
-					return nil
-				},
-			},
-			args: args{
-				conn: &fakeRWCloser{
-					fnRead: func(p []byte) (n int, err error) {
-						return bytes.NewBuffer(validPayload).Read(p)
-					},
-					fnWrite: func(p []byte) (n int, err error) {
-						want := succeedReply.Next(len(p))
-						if !reflect.DeepEqual(p, want) {
-							return 0, fmt.Errorf("%w: %v", errors.ErrUnsupported, p) // <- just to signal that p is not as expected
-						}
-						return len(p), nil
-					},
-				},
-			},
-			check: func(orig, conn io.ReadWriteCloser, err error) error {
-				if !reflect.DeepEqual(orig, conn) {
-					return fmt.Errorf("got different connection")
-				}
-
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-
-				return nil
+		"common valid": {
+			setupMocks: answers(request, []byte{1, 0}),
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, 1, asked)
 			},
 		},
-		{
-			name: "read: network error",
-			fields: fields{
-				authenticator: func(user, pass []byte) error {
-					// any is valid
-					return nil
-				},
+		"read: network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectReads(ms.conn, step{"", io.EOF})
+				return ms
 			},
-			args: args{
-				conn: &fakeRWCloser{
-					fnRead: func(p []byte) (n int, err error) {
-						return 0, io.EOF
-					},
-					fnWrite: func(p []byte) (n int, err error) {
-						return len(p), nil
-					},
-				},
-			},
-			check: func(orig, conn io.ReadWriteCloser, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("got %w, want %w", err, io.EOF)
-				}
-				if !reflect.DeepEqual(orig, conn) {
-					return fmt.Errorf("got different connection")
-				}
-				return nil
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, io.EOF)
+				require.Zero(t, asked)
 			},
 		},
-		{
-			name: "write: network error",
-			fields: fields{
-				authenticator: func(user, pass []byte) error {
-					// any is valid
-					return nil
-				},
+		"write: network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectData(ms.conn, request)
+				ms.conn.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+				return ms
 			},
-			args: args{
-				conn: &fakeRWCloser{
-					fnRead: func(p []byte) (n int, err error) {
-						return bytes.NewBuffer(validPayload).Read(p)
-					},
-					fnWrite: func(p []byte) (n int, err error) {
-						return 0, io.ErrUnexpectedEOF
-					},
-				},
-			},
-			check: func(orig, conn io.ReadWriteCloser, err error) error {
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					return fmt.Errorf("got %w, want %w", err, io.ErrUnexpectedEOF)
-				}
-				if !reflect.DeepEqual(orig, conn) {
-					return fmt.Errorf("got different connection")
-				}
-				return nil
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnitWrite)
+				require.Equal(t, 1, asked)
 			},
 		},
-		{
-			name: "invalid payload",
-			fields: fields{
-				authenticator: func(user, pass []byte) error {
-					// any is valid
-					return nil
-				},
+		"invalid payload": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectData(ms.conn, append([]byte{subnVersion + 3}, request[1:]...))
+				return ms // gets no reply
 			},
-			args: args{
-				conn: &fakeRWCloser{
-					fnRead: func(p []byte) (n int, err error) {
-						return bytes.NewBuffer(invalidPayload).Read(p)
-					},
-					fnWrite: func(p []byte) (n int, err error) {
-						return len(p), nil
-					},
-				},
-			},
-			check: func(orig, conn io.ReadWriteCloser, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected error but got nil")
-				}
-				if !reflect.DeepEqual(orig, conn) {
-					return fmt.Errorf("got different connection")
-				}
-				return nil
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errInvalidSubnVersion)
+				require.Zero(t, asked)
 			},
 		},
-		{
-			name: "auth failed",
-			fields: fields{
-				authenticator: func(user, pass []byte) error {
-					return errors.New("invalid login/pass")
-				},
-			},
-			args: args{
-				conn: &fakeRWCloser{
-					fnRead: func(p []byte) (n int, err error) {
-						return bytes.NewBuffer(validPayload).Read(p)
-					},
-					fnWrite: func(p []byte) (n int, err error) {
-						want := deniedReply.Next(len(p))
-						if !reflect.DeepEqual(p, want) {
-							return 0, fmt.Errorf("%w: %v", errors.ErrUnsupported, p) // <- just to signal that p is not as expected
-						}
-						return len(p), nil
-					},
-				},
-			},
-			check: func(orig, conn io.ReadWriteCloser, err error) error {
-				if errors.Is(err, errors.ErrUnsupported) {
-					return fmt.Errorf("response must be status denied: 0x01 0xff, got: %w", err)
-				}
-				if err == nil {
-					return fmt.Errorf("expected error but got nil")
-				}
-				if !reflect.DeepEqual(orig, conn) {
-					return fmt.Errorf("got different connection")
-				}
-				return nil
+		"auth failed": {
+			args:       args{verdict: errDenied},
+			setupMocks: answers(request, []byte{1, 0xff}),
+			check: func(t *testing.T, asked int, gotErr error) {
+				require.ErrorIs(t, gotErr, errDenied)
+				require.Equal(t, 1, asked)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := usernameAuth{
-				authenticator: tt.fields.authenticator,
-			}
-			got, err := a.auth(tt.args.conn)
-			if err := tt.check(tt.args.conn, got, err); err != nil {
-				t.Errorf("auth() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			asked := 0
+			svc := usernameAuth{authenticator: func(user, pass []byte) error {
+				asked++
+				require.Equal(t, username, string(user))
+				require.Equal(t, password, string(pass))
+				return tt.args.verdict
+			}}
+
+			got, gotErr := svc.auth(ms.conn)
+			require.Same(t, ms.conn, got)
+			tt.check(t, asked, gotErr)
 		})
 	}
 }
 
 func Test_gssapiAuth_method(t *testing.T) {
-	type fields struct {
-		gssapi func() (GSSAPI, error)
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		want   authMethod
-	}{
-		{
-			name:   "common",
-			fields: fields{},
-			want:   1, // rfc1928 gssapi method
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			a := gssapiAuth{
-				gssapi: tt.fields.gssapi,
-			}
-			if got := a.method(); got != tt.want {
-				t.Errorf("method() = %v, want %v", got, tt.want)
-			}
-		})
-	}
+	t.Parallel()
+	require.Equal(t, authMethod(1), gssapiAuth{}.method()) // rfc1928 gssapi method
 }

@@ -1,1176 +1,598 @@
 package proxyme
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
-	"reflect"
-	"strconv"
 	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
-type fakeRWCloser struct {
-	fnWrite func(p []byte) (n int, err error)
-	fnRead  func(p []byte) (n int, err error)
-	fnClose func() error
-}
-
-func (f fakeRWCloser) Write(p []byte) (n int, err error) {
-	return f.fnWrite(p)
-}
-
-func (f fakeRWCloser) Read(p []byte) (n int, err error) {
-	return f.fnRead(p)
-}
-
-func (f fakeRWCloser) Close() error {
-	return f.fnClose()
-}
-
-type fakeAuth struct {
-	fnMethod func() authMethod
-	fnAuth   func(conn io.ReadWriteCloser) (io.ReadWriteCloser, error)
-}
-
-func (f fakeAuth) method() authMethod {
-	return f.fnMethod()
-}
-
-func (f fakeAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
-	return f.fnAuth(conn)
-}
-
 func Test_failAuth(t *testing.T) {
-	type args struct {
-		state *state
+	t.Parallel()
+
+	type mockSet struct {
+		conn *MockConn
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(transition, error) error
+
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, got transition, gotErr error)
 	}{
-		{
-			name: "common, with no network error",
-			args: args{state: &state{
-				conn: &fakeRWCloser{
-					fnWrite: func(p []byte) (n int, err error) {
-						return len(p), nil
-					},
-				},
-			}},
-			check: func(fn transition, err error) error {
-				if fn != nil {
-					return fmt.Errorf("state must be nil")
-				}
-				return nil
+		"common, with no network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				ms.conn.EXPECT().Write([]byte{5, 0xff}).Return(2, nil)
+				return ms
+			},
+			check: func(t *testing.T, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errRejectedMethods)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "network error",
-			args: args{state: &state{
-				conn: &fakeRWCloser{
-					fnWrite: func(p []byte) (n int, err error) {
-						return 0, io.EOF
-					},
-				},
-			}},
-			check: func(fn transition, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected %v, but got %v", io.EOF, err)
-				}
-				if fn != nil {
-					return fmt.Errorf("state must be nil")
-				}
-				return nil
+		"network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				ms.conn.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+				return ms
+			},
+			check: func(t *testing.T, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnitWrite)
+				require.Nil(t, got)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := failAuth(tt.args.state)
-			if err := tt.check(got, err); err != nil {
-				t.Errorf("failAuth() = %v", err)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+
+			got, gotErr := failAuth(&state{conn: ms.conn, methods: []authMethod{typeLogin}})
+			tt.check(t, got, gotErr)
 		})
 	}
 }
 
 func Test_initial(t *testing.T) {
-	noAuthReq := []byte{0x05, 0x01, byte(typeNoAuth)}   // auth request with noauth method
-	loginAuthReq := []byte{0x05, 0x01, byte(typeLogin)} // auth request with login method
-	invalidAuthReq := []byte{0x05, 0x00}                // auth request with no methods
+	t.Parallel()
 
-	type args struct {
-		state *state
+	type mockSet struct {
+		conn   *MockConn
+		noAuth *MockAuthHandler // the only method of the server
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*state, transition, error) error
+
+	// sends makes the client send the greeting.
+	sends := func(greeting ...byte) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ctrl := gomock.NewController(t)
+			ms := mockSet{NewMockConn(ctrl), NewMockAuthHandler(ctrl)}
+			expectData(ms.conn, greeting)
+			return ms
+		}
+	}
+
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, ms mockSet, state *state, got transition, gotErr error)
 	}{
-		{
-			name: "common auth method (noauth)",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						auth: map[authMethod]authHandler{
-							typeNoAuth: &noAuth{},
-						},
-					},
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							if len(noAuthReq) == 0 {
-								return 0, io.EOF
-							}
-
-							n = min(len(p), len(noAuthReq))
-							copy(p, noAuthReq[:n])
-							noAuthReq = noAuthReq[n:]
-
-							return n, nil
-						},
-					},
-				},
-			},
-			check: func(state *state, transition transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if transition == nil {
-					return fmt.Errorf("unexpected nil transition")
-				}
-				if !reflect.DeepEqual(state.methods, []authMethod{typeNoAuth}) {
-					return fmt.Errorf("got %v, want = %v", state.methods, []authMethod{typeNoAuth})
-				}
-				if state.method == nil {
-					return fmt.Errorf("got nil auth handler")
-				}
-				if state.method.method() != typeNoAuth {
-					return fmt.Errorf("got method %v, want method = %v", state.method.method(), typeNoAuth)
-				}
-
-				return nil
+		"common auth method (noauth)": {
+			setupMocks: sends(5, 1, byte(typeNoAuth)),
+			check: func(t *testing.T, ms mockSet, state *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.NotNil(t, got)
+				require.Equal(t, []authMethod{typeNoAuth}, state.methods)
+				require.Same(t, ms.noAuth, state.method)
 			},
 		},
-		{
-			name: "no common auth method",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						auth: map[authMethod]authHandler{
-							typeNoAuth: &noAuth{},
-						},
-					},
-					conn: fakeRWCloser{
-						fnWrite: nil,
-						fnRead: func(p []byte) (n int, err error) {
-							if len(loginAuthReq) == 0 {
-								return 0, io.EOF
-							}
-
-							n = min(len(p), len(loginAuthReq))
-							copy(p, loginAuthReq[:n])
-							loginAuthReq = loginAuthReq[n:]
-
-							return n, nil
-						},
-						fnClose: nil,
-					},
-				},
-			},
-			check: func(state *state, transition transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if transition == nil {
-					return fmt.Errorf("unexpected nil transition")
-				}
-				if !reflect.DeepEqual(state.methods, []authMethod{typeLogin}) {
-					return fmt.Errorf("got %v, want %v", state.methods, []authMethod{typeLogin})
-				}
-				if state.method != nil {
-					return fmt.Errorf("expected nil auth handler")
-				}
-
-				return nil
+		"no common auth method": {
+			setupMocks: sends(5, 1, byte(typeLogin)),
+			check: func(t *testing.T, _ mockSet, state *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.NotNil(t, got)
+				require.Equal(t, []authMethod{typeLogin}, state.methods)
+				require.Nil(t, state.method)
 			},
 		},
-		{
-			name: "invalid auth request",
-			args: args{
-				state: &state{
-					opts: SOCKS5{},
-					conn: fakeRWCloser{
-						fnWrite: nil,
-						fnRead: func(p []byte) (n int, err error) {
-							if len(invalidAuthReq) == 0 {
-								return 0, io.EOF
-							}
-
-							n = min(len(p), len(invalidAuthReq))
-							copy(p, invalidAuthReq[:n])
-							invalidAuthReq = invalidAuthReq[n:]
-
-							return n, nil
-						},
-						fnClose: nil,
-					},
-				},
-			},
-			check: func(state *state, transition transition, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected error, but got nil")
-				}
-				if transition != nil {
-					return fmt.Errorf("want nil transition")
-				}
-				return nil
+		"invalid auth request": {
+			setupMocks: sends(5, 0),
+			check: func(t *testing.T, _ mockSet, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errEmptyMethods)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "network error",
-			args: args{
-				state: &state{
-					opts: SOCKS5{},
-					conn: fakeRWCloser{
-						fnWrite: nil,
-						fnRead: func(p []byte) (n int, err error) {
-							return 0, io.EOF
-						},
-						fnClose: nil,
-					},
-				},
-			},
-			check: func(state *state, transition transition, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("expected error, but got nil")
-				}
-				if transition != nil {
-					return fmt.Errorf("want nil transition")
-				}
-				return nil
+		"network error": {
+			setupMocks: sends(),
+			check: func(t *testing.T, _ mockSet, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, io.EOF)
+				require.Nil(t, got)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := initial(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("initial() error = %v", err)
-				return
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			state := &state{
+				opts: SOCKS5{auth: map[authMethod]authHandler{typeNoAuth: ms.noAuth}},
+				conn: ms.conn,
 			}
+
+			got, gotErr := initial(state)
+			tt.check(t, ms, state, got, gotErr)
 		})
 	}
 }
 
 func Test_authenticate(t *testing.T) {
-	hijacked := &fakeRWCloser{}
+	t.Parallel()
 
-	type args struct {
-		state *state
+	type mockSet struct {
+		conn     *MockConn
+		method   *MockAuthHandler
+		hijacked *MockConn // what the method makes of the connection
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*state, transition, error) error
+
+	// chooses makes the client get the chosen method in the reply.
+	chooses := func(t *testing.T, method authMethod) mockSet {
+		ctrl := gomock.NewController(t)
+		ms := mockSet{NewMockConn(ctrl), NewMockAuthHandler(ctrl), NewMockConn(ctrl)}
+		ms.method.EXPECT().method().Return(method)
+		ms.conn.EXPECT().Write([]byte{5, byte(method)}).Return(2, nil)
+		return ms
+	}
+
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, ms mockSet, state *state, got transition, gotErr error)
 	}{
-		{
-			name: "common noauth flow",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return len(p), nil
-						},
-					},
-					method: fakeAuth{
-						fnMethod: func() authMethod {
-							return typeNoAuth
-						},
-						fnAuth: func(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
-							return conn, nil
-						},
-					},
-				},
+		"common noauth flow": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := chooses(t, typeNoAuth)
+				ms.method.EXPECT().auth(ms.conn).Return(ms.conn, nil)
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %v", err)
-				}
-				if t == nil {
-					return fmt.Errorf("got nil transition")
-				}
-
-				return nil
+			check: func(t *testing.T, ms mockSet, state *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.NotNil(t, got)
+				require.Same(t, ms.conn, state.conn)
 			},
 		},
-		{
-			name: "check hijack connection",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return len(p), nil
-						},
-					},
-					method: fakeAuth{
-						fnMethod: func() authMethod {
-							return typeNoAuth
-						},
-						fnAuth: func(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
-							return hijacked, nil
-						},
-					},
-				},
+		"check hijack connection": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := chooses(t, typeNoAuth)
+				ms.method.EXPECT().auth(ms.conn).Return(ms.hijacked, nil)
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %v", err)
-				}
-				if t == nil {
-					return fmt.Errorf("got nil transition")
-				}
-				if s.conn != hijacked {
-					return fmt.Errorf("conn is not hijacked")
-				}
-
-				return nil
+			check: func(t *testing.T, ms mockSet, state *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.NotNil(t, got)
+				require.Same(t, ms.hijacked, state.conn)
 			},
 		},
-		{
-			name: "auth error",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return len(p), nil
-						},
-					},
-					method: fakeAuth{
-						fnMethod: func() authMethod {
-							return typeGSSAPI
-						},
-						fnAuth: func(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
-							return conn, errors.ErrUnsupported
-						},
-					},
-				},
+		"auth error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := chooses(t, typeGSSAPI)
+				ms.method.EXPECT().auth(ms.conn).Return(ms.conn, errors.ErrUnsupported)
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, errors.ErrUnsupported) {
-					return fmt.Errorf("got error %v, want %v", err, errors.ErrUnsupported)
-				}
-				if t != nil {
-					return fmt.Errorf("expected nil transition")
-				}
-				return nil
+			check: func(t *testing.T, _ mockSet, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errors.ErrUnsupported)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "network error",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return 0, io.ErrUnexpectedEOF
-						},
-					},
-					method: fakeAuth{
-						fnMethod: func() authMethod {
-							return typeNoAuth
-						},
-						fnAuth: func(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
-							return conn, nil
-						},
-					},
-				},
+		"network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ctrl := gomock.NewController(t)
+				ms := mockSet{conn: NewMockConn(ctrl), method: NewMockAuthHandler(ctrl)}
+				ms.method.EXPECT().method().Return(typeNoAuth)
+				ms.conn.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+				return ms // the authentication does not begin
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					return fmt.Errorf("got error %v, want %v", err, io.ErrUnexpectedEOF)
-				}
-				if t != nil {
-					return fmt.Errorf("expected nil transition")
-				}
-
-				return nil
+			check: func(t *testing.T, _ mockSet, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnitWrite)
+				require.Nil(t, got)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := authenticate(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("authenticate() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			state := &state{conn: ms.conn, method: ms.method}
+
+			got, gotErr := authenticate(state)
+			tt.check(t, ms, state, got, gotErr)
 		})
 	}
 }
 
 func Test_getCommand(t *testing.T) {
-	port := byte(0x77)
-	ip4 := net.ParseIP("192.168.0.1").To4()
-	validConnect := bytes.NewReader([]byte{protoVersion, byte(connect), 0x00, byte(ipv4), ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port})
-	invalidAddrType := bytes.NewReader([]byte{protoVersion, byte(connect), 0x00, 0x22, ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port})
-	invalidConnect := bytes.NewReader([]byte{protoVersion + 100, byte(connect), 0x00, 0x01, ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port})
-	unsupportedCommand := bytes.NewReader([]byte{protoVersion, byte(0x22), 0x00, 0x01, ip4[0], ip4[1], ip4[2], ip4[3], 0x00, port})
+	t.Parallel()
 
-	type args struct {
-		state *state
+	type mockSet struct {
+		conn *MockConn
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*state, transition, error) error
+
+	// sends makes the client send the command.
+	sends := func(command ...byte) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ms := mockSet{NewMockConn(gomock.NewController(t))}
+			expectData(ms.conn, command)
+			return ms
+		}
+	}
+
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, state *state, got transition, gotErr error)
 	}{
-		{
-			name: "common command",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return validConnect.Read(p)
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %v", err)
-				}
-				if t == nil {
-					return fmt.Errorf("transition must be non nil")
-				}
-				if s.command.commandType != connect {
-					return fmt.Errorf("got command type %d, want %d", s.command, connect)
-				}
-				return nil
+		"common command": {
+			setupMocks: sends(5, byte(connect), 0, byte(ipv4), 192, 168, 0, 1, 0, 0x77),
+			check: func(t *testing.T, state *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.NotNil(t, got)
+				require.Equal(t, connect, state.command.commandType)
 			},
 		},
-		{
-			name: "unsupported command type",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return unsupportedCommand.Read(p)
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected error but got nil")
-				}
-				if s.status != notSupported {
-					return fmt.Errorf("got command status %d, want %d", s.status, notSupported)
-				}
-				if t == nil {
-					return fmt.Errorf("transition must be non nil")
-				}
-				return nil
+		"unsupported command type": {
+			setupMocks: sends(5, 0x22, 0, byte(ipv4), 192, 168, 0, 1, 0, 0x77),
+			check: func(t *testing.T, state *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnsupportedCommand)
+				require.NotNil(t, got) // the client gets a reply
+				require.Equal(t, notSupported, state.status)
 			},
 		},
-		{
-			name: "unsupported address type",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return invalidAddrType.Read(p)
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, errInvalidAddrType) {
-					return fmt.Errorf("got %v, want %v", err, errInvalidAddrType)
-				}
-				return nil
+		"unsupported address type": {
+			setupMocks: sends(5, byte(connect), 0, 0x22, 192, 168, 0, 1, 0, 0x77),
+			check: func(t *testing.T, state *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errInvalidAddrType)
+				require.NotNil(t, got) // the client gets a reply
+				require.Equal(t, addressNotSupported, state.status)
 			},
 		},
-		{
-			name: "invalid command payload (invalid proto version)",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return invalidConnect.Read(p)
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected error but got nil")
-				}
-				if t != nil {
-					return fmt.Errorf("expected nil transition")
-				}
-				return nil
+		"invalid command payload (invalid proto version)": {
+			setupMocks: sends(5+100, byte(connect), 0, byte(ipv4), 192, 168, 0, 1, 0, 0x77),
+			check: func(t *testing.T, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errInvalidCommandVersion)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "network error",
-			args: args{
-				state: &state{
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return 0, io.ErrUnexpectedEOF
-						},
-					},
-				},
+		"network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectReads(ms.conn, step{"", errUnitRead})
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					return fmt.Errorf("got error %v, want %v", err, io.ErrUnexpectedEOF)
-				}
-				if t != nil {
-					return fmt.Errorf("expected nil transition")
-				}
-				return nil
+			check: func(t *testing.T, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnitRead)
+				require.Nil(t, got)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := getCommand(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("getCommand() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			state := &state{conn: ms.conn}
+
+			got, gotErr := getCommand(state)
+			tt.check(t, state, got, gotErr)
 		})
 	}
 }
 
 func Test_failCommand(t *testing.T) {
+	t.Parallel()
+
 	type args struct {
-		state *state
+		command commandRequest
+		status  commandStatus
 	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*state, transition, error) error
+	type mockSet struct {
+		conn *MockConn
+	}
+
+	// replies makes the client get exactly this reply.
+	replies := func(reply []byte) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ms := mockSet{NewMockConn(gomock.NewController(t))}
+			ms.conn.EXPECT().Write(reply).Return(len(reply), nil)
+			return ms
+		}
+	}
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, gotErr error)
 	}{
-		{
-			name: "common case",
+		"common case": {
 			args: args{
-				state: &state{
-					command: commandRequest{
-						version:     5,
-						commandType: connect,
-						rsv:         0,
-						addressType: domainName, // <<- invalid address type
-						addr:        []byte("google.com"),
-						port:        80,
-					},
-					status: notAllowed,
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return len(p), nil
-						},
-					},
-				},
+				command: commandRequest{5, connect, 0, domainName, []byte("google.com"), 80},
+				status:  notAllowed,
 			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %v", err)
-				}
-
-				if t != nil {
-					return fmt.Errorf("want nil transition")
-				}
-
-				return nil
-			},
+			setupMocks: replies(append([]byte{5, 2, 0, 3, 10}, "google.com\x00\x50"...)),
+			check:      func(t *testing.T, gotErr error) { require.NoError(t, gotErr) },
 		},
-		{
-			name: "unknown address type",
-			args: args{
-				state: &state{
-					command: commandRequest{
-						version:     5,
-						commandType: connect,
-						rsv:         0,
-						addressType: 18, // <<- invalid address type
-						addr:        nil,
-						port:        0,
-					},
-					status: addressNotSupported,
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return len(p), nil
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if t != nil {
-					return fmt.Errorf("want nil transition")
-				}
-
-				return nil
-			},
+		"unknown address type": {
+			args:       args{command: commandRequest{5, connect, 0, 18, nil, 0}, status: addressNotSupported},
+			setupMocks: replies([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0}),
+			check:      func(t *testing.T, gotErr error) { require.NoError(t, gotErr) },
 		},
-		{
-			name: "network error",
+		"network error": {
 			args: args{
-				state: &state{
-					command: commandRequest{
-						version:     5,
-						commandType: connect,
-						rsv:         0,
-						addressType: ipv4,
-						addr:        []byte{192, 0, 2, 7},
-						port:        80,
-					},
-					status: notSupported,
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return 0, io.EOF
-						},
-					},
-				},
+				command: commandRequest{5, connect, 0, ipv4, []byte{192, 0, 2, 7}, 80},
+				status:  notSupported,
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("got %v, want %v", err, io.EOF)
-				}
-
-				if t != nil {
-					return fmt.Errorf("want nil transition")
-				}
-
-				return nil
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				ms.conn.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+				return ms
 			},
+			check: func(t *testing.T, gotErr error) { require.ErrorIs(t, gotErr, errUnitWrite) },
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := failCommand(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("failCommand() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+
+			got, gotErr := failCommand(&state{conn: ms.conn, command: tt.args.command, status: tt.args.status})
+			require.Nil(t, got) // nothing follows
+			tt.check(t, gotErr)
 		})
 	}
 }
 
 func Test_runBind(t *testing.T) {
+	t.Parallel()
+
 	type args struct {
-		state *state
+		noListen bool
 	}
-	tests := []struct {
-		name    string
-		args    args
-		check   func(*state, transition, error) error
-		wantErr bool
+	type mockSet struct {
+		operations *MockOperations
+	}
+
+	tests := map[string]struct {
+		args args
+		want commandStatus
 	}{
-		{
-			name: "no listen",
-			args: args{
-				state: &state{},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexcepted error: %w", err)
-				}
-				if t == nil {
-					return fmt.Errorf("got nil transition")
-				}
-				if s.status != notAllowed {
-					return fmt.Errorf("got status %d, want %d", s.status, notAllowed)
-				}
-				return nil
-			},
-		},
-		{
-			name: "yes listen",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						listen: func() (net.Listener, error) {
-							return nil, nil
-						},
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexcepted error: %w", err)
-				}
-				if t == nil {
-					return fmt.Errorf("got nil transition")
-				}
-				if s.status != succeeded {
-					return fmt.Errorf("got status %d, want %d", s.status, succeeded)
-				}
-				return nil
-			},
-		},
+		"no listen":  {args{noListen: true}, notAllowed},
+		"yes listen": {args{}, succeeded},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := runBind(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("runBind() error = %v", err)
-				return
+	// Listen is not called yet.
+	setupMocks := func(t *testing.T) mockSet { return mockSet{NewMockOperations(gomock.NewController(t))} }
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := setupMocks(t)
+			state := &state{}
+			if !tt.args.noListen {
+				state.opts.listen = ms.operations.Listen
 			}
+
+			got, gotErr := runBind(state)
+			require.NoError(t, gotErr)
+			require.NotNil(t, got)
+			require.Equal(t, tt.want, state.status)
 		})
 	}
 }
 
 func Test_parseAddress(t *testing.T) {
-	ipv4Addr, _ := net.ResolveTCPAddr("tcp", "192.168.1.1:7777")
-	ipv6Addr, _ := net.ResolveTCPAddr("tcp", "[2001:db8::1]:http")
-	ipv4UDPAddr, _ := net.ResolveUDPAddr("tcp", "192.168.1.1:7777")
+	t.Parallel()
 
 	type args struct {
 		addr net.Addr
 	}
-	tests := []struct {
-		name    string
-		args    args
-		want    addressType
-		want1   net.IP
-		want2   int
-		wantErr bool
+	type result struct {
+		addrType addressType
+		ip       net.IP
+		port     int
+	}
+
+	tests := map[string]struct {
+		args  args
+		check func(t *testing.T, got result, gotErr error)
 	}{
-		{
-			name: "non tcp addr",
-			args: args{
-				addr: ipv4UDPAddr,
+		"non tcp addr": {
+			args: args{&net.UDPAddr{IP: net.IP{192, 168, 1, 1}, Port: 7777}},
+			check: func(t *testing.T, got result, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnknownAddr)
+				require.Equal(t, result{}, got)
 			},
-			want:    0,
-			want1:   nil,
-			want2:   0,
-			wantErr: true,
 		},
-		{
-			name: "ipv4",
-			args: args{
-				addr: ipv4Addr,
+		"ipv4": {
+			args: args{tcpAddr("192.168.1.1", 7777)},
+			check: func(t *testing.T, got result, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, result{ipv4, net.IP{192, 168, 1, 1}, 7777}, got)
 			},
-			want:    ipv4,
-			want1:   net.ParseIP("192.168.1.1").To4(),
-			want2:   7777,
-			wantErr: false,
 		},
-		{
-			name: "ipv6",
-			args: args{
-				addr: ipv6Addr,
+		"ipv6": {
+			args: args{tcpAddr("2001:db8::1", 80)},
+			check: func(t *testing.T, got result, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Equal(t, result{ipv6, net.ParseIP("2001:db8::1"), 80}, got)
 			},
-			want:    ipv6,
-			want1:   net.ParseIP("2001:db8::1").To16(),
-			want2:   80,
-			wantErr: false,
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, got1, got2, err := parseAddress(tt.args.addr)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("parseAddress() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if got != tt.want {
-				t.Errorf("parseAddress() got = %v, want %v", got, tt.want)
-			}
-			if !bytes.Equal(got1, tt.want1) {
-				t.Errorf("parseAddress() got1 = %v, want %v", got1, tt.want1)
-			}
-			if got2 != tt.want2 {
-				t.Errorf("parseAddress() got2 = %v, want %v", got2, tt.want2)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var got result
+			var gotErr error
+			got.addrType, got.ip, got.port, gotErr = parseAddress(tt.args.addr)
+			tt.check(t, got, gotErr)
 		})
 	}
 }
 
-// makeTCPConn returns a connection to a local server that closes it at once.
-func makeTCPConn() (net.Conn, error) {
-	ls, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		return nil, err
-	}
-	defer ls.Close()
-	go func() {
-		if conn, err := ls.Accept(); err == nil {
-			_ = conn.Close()
-		}
-	}()
-
-	return net.Dial("tcp", ls.Addr().String())
-}
+// Every case runs in a bubble of synctest, because a successful CONNECT relays both directions at the same time.
 func Test_runConnect(t *testing.T) {
-	ipaddr, _ := net.ResolveTCPAddr("tcp", "192.168.1.1:1234")
+	t.Parallel()
 
-	validTCPConn, err := makeTCPConn()
-	if err != nil {
-		t.Fatalf("failed to start tcp server: %v", err)
+	type mockSet struct {
+		operations     *MockOperations
+		client, remote *MockTCPConn
+	}
+	command := commandRequest{5, connect, 0, ipv4, []byte{192, 168, 1, 1}, 1234}
+	reply := []byte{5, 0, 0, 1, 192, 0, 2, 9, 0x12, 0x34} // names the local address of the remote connection
+
+	// connects makes connect return the result for the address of the command. The address is checked inside the call:
+	// with an exact matcher gomock would end the goroutine of connect, and the session would go on without a connection.
+	connects := func(t *testing.T, connectErr error) mockSet {
+		ctrl := gomock.NewController(t)
+		ms := mockSet{NewMockOperations(ctrl), NewMockTCPConn(ctrl), NewMockTCPConn(ctrl)}
+		ms.operations.EXPECT().Connect(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, addrType int, addr []byte, port int) (net.Conn, error) {
+				assert.Equal(t, int(ipv4), addrType)
+				assert.Equal(t, command.addr, addr)
+				assert.Equal(t, 1234, port)
+				if connectErr != nil {
+					return nil, connectErr
+				}
+				return ms.remote, nil
+			})
+		if connectErr != nil {
+			return ms
+		}
+		ms.remote.EXPECT().LocalAddr().Return(tcpAddr("192.0.2.9", 0x1234))
+		ms.remote.EXPECT().Close().Return(nil)
+		return ms
+	}
+	fails := func(connectErr error) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet { return connects(t, connectErr) }
+	}
+	// refused is the check of a command that is answered with the status because of the error want.
+	refused := func(status commandStatus, want error) func(*testing.T, *state, transition, error) {
+		return func(t *testing.T, state *state, got transition, gotErr error) {
+			require.ErrorIs(t, gotErr, want)
+			require.NotNil(t, got) // the client gets a reply
+			require.Equal(t, status, state.status)
+		}
 	}
 
-	resultBuffer := bytes.Buffer{}
-
-	type args struct {
-		state *state
-	}
-	tests := []struct {
-		name  string
-		args  args
-		check func(*state, transition, error) error
+	tests := map[string]struct {
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, state *state, got transition, gotErr error)
 	}{
-		{
-			name: "connect error: not allowed",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							// check that all params are passed well
-							if addressType != int(ipv4) {
-								return nil, fmt.Errorf("got invalid address type")
-							}
-							if !bytes.Equal(addr, ipaddr.IP.To4()) {
-								return nil, fmt.Errorf("got invalid ip address")
-							}
-							if port != ipaddr.Port {
-								return nil, fmt.Errorf("got port %d, want %d", port, ipaddr.Port)
-							}
-							return nil, ErrNotAllowed
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
+		"connect error: not allowed": {
+			fails(ErrNotAllowed), refused(notAllowed, ErrNotAllowed),
+		},
+		"connect error: host unreachable": {
+			fails(ErrHostUnreachable), refused(hostUnreachable, ErrHostUnreachable),
+		},
+		"connect error: connection connectionRefused": {
+			fails(ErrConnectionRefused), refused(connectionRefused, ErrConnectionRefused),
+		},
+		"connect error: network unreachable": {
+			fails(ErrNetworkUnreachable), refused(networkUnreachable, ErrNetworkUnreachable),
+		},
+		"connect error: ttl expired": {
+			fails(ErrTTLExpired), refused(ttlExpired, ErrTTLExpired),
+		},
+		"connect error: sock failure": { // any other error
+			fails(io.EOF), refused(sockFailure, io.EOF),
+		},
+		"reply: network error": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := connects(t, nil)
+				ms.client.EXPECT().Write(gomock.Any()).Return(0, errUnitWrite)
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, ErrNotAllowed) {
-					return fmt.Errorf("unexpected error: %w, want %w", err, ErrNotAllowed)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != notAllowed {
-					return fmt.Errorf("got status %d, want %d", s.status, notAllowed)
-				}
-				return nil
+			check: func(t *testing.T, _ *state, got transition, gotErr error) {
+				require.ErrorIs(t, gotErr, errUnitWrite)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "connect error: host unreachable",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return nil, ErrHostUnreachable
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
+		"reply success": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := connects(t, nil)
+				ms.client.EXPECT().Write(reply).Return(len(reply), nil)
+				// both sides end without data
+				ms.client.EXPECT().Read(gomock.Any()).Return(0, io.EOF)
+				ms.remote.EXPECT().CloseWrite().Return(nil)
+				ms.remote.EXPECT().Read(gomock.Any()).Return(0, io.EOF)
+				ms.client.EXPECT().CloseWrite().Return(nil)
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, ErrHostUnreachable) {
-					return fmt.Errorf("unexpected error: %w, want %w", err, ErrHostUnreachable)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != hostUnreachable {
-					return fmt.Errorf("got status %d, want %d", s.status, hostUnreachable)
-				}
-				return nil
+			check: func(t *testing.T, _ *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Nil(t, got)
 			},
 		},
-		{
-			name: "connect error: connection connectionRefused",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return nil, ErrConnectionRefused
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
+		"reply success, then the remote server fails": { // does not wait for the client
+			setupMocks: func(t *testing.T) mockSet {
+				ms := connects(t, nil)
+				ms.client.EXPECT().Write(reply).Return(len(reply), nil)
+				ms.remote.EXPECT().Read(gomock.Any()).Return(0, errUnitRead)
+				ms.client.EXPECT().Read(gomock.Any()).DoAndReturn(func([]byte) (int, error) {
+					<-t.Context().Done() // until the caller closes the connection
+					return 0, net.ErrClosed
+				})
+				return ms
 			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, ErrConnectionRefused) {
-					return fmt.Errorf("unexpected error: %w, want: %w", err, ErrConnectionRefused)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != connectionRefused {
-					return fmt.Errorf("got status %d, want %d", s.status, connectionRefused)
-				}
-				return nil
-			},
-		},
-		{
-			name: "connect error: network unreachable",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return nil, ErrNetworkUnreachable
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, ErrNetworkUnreachable) {
-					return fmt.Errorf("unexpected error: %w, want: %w", err, ErrNetworkUnreachable)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != networkUnreachable {
-					return fmt.Errorf("got status %d, want %d", s.status, networkUnreachable)
-				}
-				return nil
-			},
-		},
-		{
-			name: "connect error: ttl expired",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return nil, ErrTTLExpired
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, ErrTTLExpired) {
-					return fmt.Errorf("unexpected error: %w, want: %w", err, ErrTTLExpired)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != ttlExpired {
-					return fmt.Errorf("got status %d, want %d", s.status, ttlExpired)
-				}
-				return nil
-			},
-		},
-		{
-			name: "connect error: sock failure",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return nil, io.EOF // any other error
-						},
-					},
-					conn: nil,
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("unexpected error: %w, want: %w", err, io.EOF)
-				}
-				if t == nil {
-					return fmt.Errorf("got transition nil")
-				}
-				if s.status != sockFailure {
-					return fmt.Errorf("got status %d, want %d", s.status, sockFailure)
-				}
-				return nil
-			},
-		},
-		{
-			name: "reply: network error",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return validTCPConn, nil
-						},
-					},
-					conn: fakeRWCloser{
-						fnWrite: func(p []byte) (n int, err error) {
-							return 0, io.EOF
-						},
-					},
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if !errors.Is(err, io.EOF) {
-					return fmt.Errorf("unexpected error: %w, want %w", err, io.EOF)
-				}
-				if t != nil {
-					return fmt.Errorf("want transition nil")
-				}
-				return nil
-			},
-		},
-		{
-			name: "reply success",
-			args: args{
-				state: &state{
-					opts: SOCKS5{
-						connect: func(_ context.Context, addressType int, addr []byte, port int) (net.Conn, error) {
-							return validTCPConn, nil
-						},
-					},
-					conn: fakeRWCloser{
-						fnRead: func(p []byte) (n int, err error) {
-							return 0, io.EOF
-						},
-						fnWrite: func(p []byte) (n int, err error) {
-							return resultBuffer.Write(p)
-						},
-						fnClose: func() error {
-							return nil
-						},
-					},
-					command: commandRequest{
-						commandType: connect,
-						addressType: ipv4,
-						addr:        ipaddr.IP.To4(),
-						port:        uint16(ipaddr.Port),
-					},
-				},
-			},
-			check: func(s *state, t transition, err error) error {
-				if err != nil {
-					return fmt.Errorf("unexpected error: %w", err)
-				}
-				if t != nil {
-					return fmt.Errorf("want transition nil")
-				}
-				p := resultBuffer.Bytes()
-				resultBuffer.Reset()
-
-				if p[0] != byte(protoVersion) {
-					return fmt.Errorf("got proto version %d, want %d", p[0], protoVersion)
-				}
-				if p[1] != byte(succeeded) {
-					return fmt.Errorf("got status %d, want %d", p[1], succeeded)
-				}
-				if p[2] != byte(0) {
-					return fmt.Errorf("got rsv %d, want %d", p[2], 0)
-				}
-				if p[3] != byte(ipv4) {
-					return fmt.Errorf("got address type %d, want %d", p[3], ipv4)
-				}
-				ip := p[4:8]
-				localAddr := validTCPConn.(*net.TCPConn).LocalAddr().(*net.TCPAddr)
-				if !bytes.Equal(ip, localAddr.IP.To4()) {
-					return fmt.Errorf("got address %v, want %v", ip, localAddr.IP.To4())
-				}
-				return nil
+			check: func(t *testing.T, _ *state, got transition, gotErr error) {
+				require.NoError(t, gotErr)
+				require.Nil(t, got)
 			},
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := runConnect(tt.args.state)
-			if err := tt.check(tt.args.state, got, err); err != nil {
-				t.Errorf("runConnect() error = %v", err)
-				return
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ms := tt.setupMocks(t)
+				state := &state{
+					opts:    SOCKS5{connect: ms.operations.Connect},
+					conn:    ms.client,
+					command: command,
+				}
+
+				got, gotErr := runConnect(state)
+				synctest.Wait() // what is left of the session is waiting for the client
+				tt.check(t, state, got, gotErr)
+			})
 		})
 	}
 }
 
 func Test_buildDialAddress(t *testing.T) {
-	port := 777
-	ip4 := "192.168.1.1"
-	ip6 := "2001:db8::1"
-	domain := "google.com"
+	t.Parallel()
 
 	type args struct {
-		addressType int
+		addressType addressType
 		addr        []byte
-		port        int
 	}
-	tests := []struct {
-		name string
+
+	tests := map[string]struct {
 		args args
 		want string
 	}{
-		{
-			name: "ipv4",
-			args: args{
-				addressType: int(ipv4),
-				addr:        net.ParseIP(ip4).To4(),
-				port:        port,
-			},
-			want: net.JoinHostPort(ip4, strconv.Itoa(port)),
-		},
-		{
-			name: "ipv6",
-			args: args{
-				addressType: int(ipv6),
-				addr:        net.ParseIP(ip6).To16(),
-				port:        port,
-			},
-			want: net.JoinHostPort(ip6, strconv.Itoa(port)),
-		},
-		{
-			name: "domain",
-			args: args{
-				addressType: int(domainName),
-				addr:        []byte(domain),
-				port:        port,
-			},
-			want: net.JoinHostPort(domain, strconv.Itoa(port)),
-		},
+		"ipv4":   {args{ipv4, []byte{192, 168, 1, 1}}, "192.168.1.1:777"},
+		"ipv6":   {args{ipv6, net.ParseIP("2001:db8::1")}, "[2001:db8::1]:777"},
+		"domain": {args{domainName, []byte("google.com")}, "google.com:777"},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := buildDialAddress(tt.args.addressType, tt.args.addr, tt.args.port); got != tt.want {
-				t.Errorf("buildDialAddress() = %v, want %v", got, tt.want)
-			}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, buildDialAddress(int(tt.args.addressType), tt.args.addr, 777))
 		})
 	}
 }

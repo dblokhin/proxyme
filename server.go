@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var errNoAuthMethod = errors.New("none of SOCKS5 authenticate method are specified")
+
 // Time limits that apply when the corresponding field of Options is zero.
 const (
 	DefaultHandshakeTimeout = 30 * time.Second
@@ -294,7 +296,7 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 	}
 
 	if len(res) == 0 {
-		return nil, errors.New("none of SOCKS5 authenticate method are specified")
+		return nil, errNoAuthMethod
 	}
 
 	return res, nil
