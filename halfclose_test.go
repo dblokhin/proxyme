@@ -596,13 +596,10 @@ func (s *session) greetGSS() {
 	s.receiveGSS(gssProtection, 1)
 }
 
-// sendGSSCommand sends a command with an IPv4 address after greetGSS. Each field gets a message of its own:
-// how fields may be split is not the subject of the tests that use it.
+// sendGSSCommand sends a command after greetGSS.
 func (s *session) sendGSSCommand(command []byte) {
 	s.t.Helper()
-	for _, field := range [][]byte{command[:1], command[1:2], command[2:3], command[3:4], command[4:8], command[8:]} {
-		s.send(gssMessage(gssEncapsulation, mask(field))...)
-	}
+	s.send(gssMessage(gssEncapsulation, mask(command))...)
 }
 
 // startGSS brings a session with GSSAPI authentication to relaying after CONNECT.

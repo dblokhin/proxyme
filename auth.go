@@ -1,7 +1,6 @@
 package proxyme
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 )
@@ -105,10 +104,9 @@ func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	}
 
 	// make encapsulated conn
-	return gssConn{
+	return &gssConn{
 		raw:    conn,
 		gssapi: gssapi,
-		buffer: bytes.Buffer{},
 	}, nil
 }
 

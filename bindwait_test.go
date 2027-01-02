@@ -156,7 +156,7 @@ type gssClient struct {
 }
 
 // gssMaxPart is the largest part of the data that gssClient puts into one message.
-const gssMaxPart = 32 << 10
+const gssMaxPart = gssMaxTokenSize
 
 func (c *gssClient) Read(p []byte) (int, error) {
 	for len(c.rest) == 0 {

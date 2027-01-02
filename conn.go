@@ -14,52 +14,48 @@ func closeWrite(conn io.Writer) error {
 	return errors.ErrUnsupported
 }
 
-// gssConn is encapsulated GSSAPI connection.
+// gssConn is encapsulated GSSAPI connection. To its reader it is a stream of bytes: the borders of the messages
+// do not show.
 type gssConn struct {
 	raw    io.ReadWriteCloser
 	gssapi GSSAPI
-	buffer bytes.Buffer
+	buffer bytes.Buffer // decoded data that has not been read yet
 }
 
-func (g gssConn) Read(p []byte) (int, error) {
+func (g *gssConn) Read(p []byte) (int, error) {
 	// from raw conn -> gssapi decode -> encapsulated conn -> payload
+	for g.buffer.Len() == 0 { // a message may carry no data
+		if err := g.receive(); err != nil {
+			return 0, err
+		}
+	}
+
+	return g.buffer.Read(p)
+}
+
+// receive takes the next message from the connection beneath and puts its data into the buffer.
+func (g *gssConn) receive() error {
 	var msg gssapiMessage
 
-	if g.buffer.Len() > 0 {
-		defer func() {
-			if g.buffer.Len() == 0 {
-				g.buffer.Reset()
-			}
-		}()
-
-		return g.buffer.Read(p)
+	if _, err := msg.ReadFrom(g.raw); err != nil {
+		return err
 	}
-
-	_, err := msg.ReadFrom(g.raw)
-	if err != nil {
-		return 0, err
-	}
-
 	if err := msg.validate(gssEncapsulation); err != nil {
-		return 0, err
+		return err
 	}
 
 	payload, err := g.gssapi.Decode(msg.token)
 	if err != nil {
-		return 0, err
+		return err
 	}
 
-	n := copy(p, payload)
-	if n < len(payload) {
-		if _, err := g.buffer.Write(payload[n:]); err != nil {
-			return n, err
-		}
-	}
+	// the buffer keeps a copy: the payload belongs to the implementation of GSSAPI, which may use its memory again
+	_, err = g.buffer.Write(payload)
 
-	return n, nil
+	return err
 }
 
-func (g gssConn) Write(p []byte) (int, error) {
+func (g *gssConn) Write(p []byte) (int, error) {
 	// payload -> encapsulated conn -> gssapi encode -> raw conn
 	const maxChunkSize = 1<<16 - 5
 
@@ -99,11 +95,11 @@ func (g gssConn) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (g gssConn) Close() error {
+func (g *gssConn) Close() error {
 	return g.raw.Close()
 }
 
 // CloseWrite ends the sending direction of the connection beneath: GSSAPI has no message for the end of the stream.
-func (g gssConn) CloseWrite() error {
+func (g *gssConn) CloseWrite() error {
 	return closeWrite(g.raw)
 }
