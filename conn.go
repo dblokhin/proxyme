@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 )
 
 // closeWrite ends the sending direction of conn and leaves the other one open.
@@ -12,6 +13,31 @@ func closeWrite(conn io.Writer) error {
 		return c.CloseWrite()
 	}
 	return errors.ErrUnsupported
+}
+
+// copiesItself tells whether io.Copy may leave the copying to dst or to the system.
+func copiesItself(dst io.Writer) bool {
+	switch dst.(type) {
+	case io.ReaderFrom, *net.UnixConn: // the system copies from TCP to *net.UnixConn, although it is no io.ReaderFrom
+		return true
+	default:
+		return false
+	}
+}
+
+// notingWriter keeps the error of Write. So an error of io.Copy that is not kept here comes from the source.
+type notingWriter struct {
+	io.Writer
+	err error
+}
+
+func (w *notingWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }
 
 // gssConn is encapsulated GSSAPI connection. To its reader it is a stream of bytes: the borders of the messages

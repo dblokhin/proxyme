@@ -126,13 +126,23 @@ the second reply, and then `Handle` closes its connection.
 A client or a server that has finished sending (TCP half-close) still gets everything that the other side sends.
 The proxy passes the end of one direction on by the method `CloseWrite() error` of the connection, as `*net.TCPConn`
 has it. If a connection given to `Handle`, returned by `Connect` or accepted by the listener of `Listen` hides this
-method, for example in a struct that embeds `net.Conn`, the session ends at this moment, and data that is still on the
-way in the other direction is lost. Add the method to such a wrapper:
+method, for example in a struct that embeds `net.Conn`, the session ends at this moment. Data that is still on the
+way in the other direction is lost, and a client that is still sending may lose the end of the answer too. Add
+the method to such a wrapper:
 ```go
 func (c wrapper) CloseWrite() error {
 	return c.tcp.CloseWrite()
 }
 ```
+
+A server may also answer and close its connection before it has read everything, for example when it refuses an upload.
+The client then still gets everything that has arrived from the server, and after it the end of the stream. Closing
+the client connection while the client is sending would destroy the end of this answer, so the proxy goes on reading from
+the client and drops what the server does not take. The session ends when the client has finished too, at the latest
+30 seconds after the connection to the server has failed. `onError` is not called. So a session may outlive its server
+by 30 seconds, unless `IdleTimeout` or the context ends it earlier. Dropped data does not count for `IdleTimeout`.
+
+If the connection to the client fails, the session ends at once.
 
 ### Binary Usage: SOCKS5 server proxyme
 Check [this](https://github.com/dblokhin/proxyme-server) out to use socks5 server. You can pull the ready-to-use image from [Docker Hub](https://hub.docker.com/r/dblokhin/proxyme).

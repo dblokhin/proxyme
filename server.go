@@ -212,7 +212,12 @@ type Options struct {
 	// that the receiving side is slow to accept counts when all of it is accepted.
 	// When it expires, both connections are closed.
 	//
-	// It is also the only limit for a session where one side has finished sending and the other one is silent.
+	// After the connection to the remote server has failed, a session lasts at most 30 seconds more, see Handle.
+	// A shorter IdleTimeout also applies then. Data of the client that is dropped because the server
+	// does not take it any more is not relayed and does not keep the session.
+	//
+	// It is also the only limit for a session where one side has finished sending and the other one is silent,
+	// as long as no connection has failed.
 	// TCP does not show whether a side that has finished sending still reads, so a session whose client has
 	// gone stays until the server sends something, closes its connection or this limit expires.
 	//
@@ -331,11 +336,22 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 // A command whose version is not 5 gets no reply, because its sender does not speak SOCKS5.
 //
 // Each direction is relayed until its own end: when one side has finished sending, the other one gets
-// the end of the stream and can still send. The session ends when both sides have finished or when relaying
-// fails in one direction. Read and Write of conn run at the same time then, and also while BIND waits for
-// its peer, see Options.Listen. To pass the end on to the client, conn needs a method CloseWrite() error,
-// as *net.TCPConn has it. Without the method, or if it returns an error, the session ends as soon as
-// the remote server has finished sending.
+// the end of the stream and can still send. The session ends when both sides have finished. Read and Write of conn
+// run at the same time then, and also while BIND waits for its peer, see Options.Listen.
+//
+// A connection fails when writing to it fails or when reading from it fails with anything but the end of the stream.
+// None of this is reported to onError.
+//   - If the connection to the client fails, the session ends at once.
+//   - If the connection to the remote server fails, the client still gets everything that has arrived from the server,
+//     and then the end of the stream. A server may answer and close before it has read the whole request, and closing
+//     the client connection while the client is sending would destroy the end of this answer. So the proxy goes on
+//     reading from the client and drops what the server does not take. The session ends when the client has finished
+//     sending and has got the answer, at the latest 30 seconds after the failure. So it may outlive its server
+//     by this time. The end of the context and Options.IdleTimeout can end it earlier and are reported as always.
+//
+// To pass the end on to the client, conn needs a method CloseWrite() error, as *net.TCPConn has it. Without
+// the method, or if it returns an error, the session ends as soon as the remote server has finished sending or its
+// data has come to an end after a failure. A client that is still sending at this moment may lose the end of the data.
 //
 // Parameters:
 //
