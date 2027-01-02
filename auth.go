@@ -18,7 +18,8 @@ const (
 type authHandler interface {
 	// auth method according to rfc 1928
 	method() authMethod
-	// auth conducts auth on the connection (and returns upgraded conn if needed)
+	// auth conducts auth on the connection and returns the one on which the session goes on: conn itself, or
+	// an encapsulated one if the method protects what follows
 	auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error)
 }
 
@@ -76,6 +77,9 @@ const (
 	gssProtection     uint8 = 2
 	gssEncapsulation  uint8 = 3
 
+	// gssNoProtection is the protection level without encapsulation. RFC 1961 does not know it, but curl needs it.
+	gssNoProtection byte = 0
+
 	// gssRefused stands in place of the message type and ends the message
 	gssRefused uint8 = 0xff
 )
@@ -88,8 +92,8 @@ func (a gssapiAuth) method() authMethod {
 	return typeGSSAPI
 }
 
-// auth authenticates and returns encapsulated conn.
-// encapsulated conn MUST be non nil.
+// auth authenticates the client and agrees with it on the protection level, which selects the connection for the rest
+// of the session: conn itself or an encapsulated one.
 func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	gssapi, err := a.gssapi()
 	if err != nil {
@@ -113,14 +117,19 @@ func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	}
 
 	// agreement message protection stage
-	err = gssRound(conn, gssProtection, func(token []byte) ([]byte, error) {
-		return agreeProtection(gssapi, token)
+	var level byte
+	err = gssRound(conn, gssProtection, func(token []byte) (output []byte, err error) {
+		level, output, err = agreeProtection(gssapi, token)
+		return output, err
 	})
 	if err != nil {
 		return conn, err
 	}
 
-	// make encapsulated conn
+	if level == gssNoProtection {
+		return conn, nil
+	}
+
 	return &gssConn{
 		raw:    conn,
 		gssapi: gssapi,
@@ -173,22 +182,25 @@ func refuseGSS(conn io.Writer, reason error) error {
 	return reason
 }
 
-// agreeProtection returns the answer to the token with the protection level that the client demands.
-func agreeProtection(gssapi GSSAPI, token []byte) ([]byte, error) {
+// agreeProtection returns the agreed protection level and the answer that tells it to the client. The token holds
+// the level that the client offers.
+func agreeProtection(gssapi GSSAPI, token []byte) (level byte, output []byte, err error) {
 	data, err := gssapi.Decode(token)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
 	if len(data) != 1 {
-		return nil, fmt.Errorf("%w: %d bytes", errInvalidProtectionLevel, len(data))
+		return 0, nil, fmt.Errorf("%w: %d bytes", errInvalidProtectionLevel, len(data))
 	}
 
 	// takes the security context protection level which the server agrees to
-	lvl, err := gssapi.AcceptProtectionLevel(data[0])
+	level, err = gssapi.AcceptProtectionLevel(data[0])
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 
-	return gssapi.Encode([]byte{lvl})
+	output, err = gssapi.Encode([]byte{level})
+
+	return level, output, err
 }
