@@ -11,30 +11,6 @@ import (
 // A command fails for lack of an address only if its client cannot do without it.
 // Source of all of them: issue #16. "Owner", "follows" and "chosen by the agents" in the comments refer to it.
 
-// unknownAddrs are the addresses that no reply can name. Options.Connect and Options.Listen may return connections
-// and listeners of any kind, so each of them may turn up.
-var unknownAddrs = []struct {
-	name string
-	addr net.Addr
-}{
-	{"Unix address", &net.UnixAddr{Name: "@tunnel", Net: "unix"}},
-	{"UDP address", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 7}},
-	{"address of net.Pipe", pipeAddr()},
-	{"no address", nil},
-	{"nil TCP address", (*net.TCPAddr)(nil)},
-	{"TCP address without IP", &net.TCPAddr{}},
-	{"TCP address with only a port", &net.TCPAddr{Port: 7}},
-	{"IP of 3 bytes", &net.TCPAddr{IP: make(net.IP, 3), Port: 7}},
-	{"IP of 5 bytes", &net.TCPAddr{IP: make(net.IP, 5), Port: 7}},
-	{"IP of 15 bytes", &net.TCPAddr{IP: make(net.IP, 15), Port: 7}},
-	{"IP of 17 bytes", &net.TCPAddr{IP: make(net.IP, 17), Port: 7}},
-}
-
-func pipeAddr() net.Addr {
-	conn, _ := net.Pipe()
-	return conn.LocalAddr()
-}
-
 // connectRequests are requests of CONNECT with each type of address.
 var connectRequests = map[string][]byte{
 	"IPv4": commandTo(connect, tcpAddr("10.1.2.3", 80)),

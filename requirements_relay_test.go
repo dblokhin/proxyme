@@ -11,202 +11,127 @@ import (
 	"time"
 )
 
-// The tests of this file hold the promises about a side, the client or the remote server, that ends its sending
-// direction while the session relays data: it has nothing more to send (a TCP FIN), but it can still read.
-// Source of all of them: issue #7. "Follows" and "chosen by the agents" in the comments refer to it.
+// startProxy runs a SOCKS5 proxy on a local TCP port and returns its address.
+func startProxy(t *testing.T, opts Options) string {
+	t.Helper()
 
-// ending is a connection that ends its sending direction by the given function.
-type ending struct {
-	net.Conn
-	closeWrite func() error
-}
-
-func (c ending) CloseWrite() error { return c.closeWrite() }
-
-type connKind struct {
-	name string
-	wrap func(net.Conn) net.Conn
-}
-
-var (
-	// endingKinds are connections that can end only their sending direction.
-	endingKinds = []connKind{
-		{"*net.TCPConn", func(c net.Conn) net.Conn { return c }},
-		{"own CloseWrite", func(c net.Conn) net.Conn { return ending{c, c.(*net.TCPConn).CloseWrite} }},
-	}
-	// notEndingKinds are connections that cannot do it.
-	notEndingKinds = []connKind{
-		{"no CloseWrite", func(c net.Conn) net.Conn { return struct{ net.Conn }{c} }},
-		{"failing CloseWrite", func(c net.Conn) net.Conn {
-			return ending{c, func() error { return errors.New("refused by the test") }}
-		}},
-	}
-)
-
-// relaying describes a session that relays data. The zero values are the defaults.
-type relaying struct {
-	command commandType
-	ctx     context.Context
-	opts    Options
-	client  func(net.Conn) io.ReadWriteCloser // wraps the connection to the client
-	server  func(net.Conn) net.Conn           // wraps the connection to the remote server
-}
-
-// relayed is a session with the remote end and the two connections that the proxy holds.
-type relayed struct {
-	*session
-	server *net.TCPConn
-	held   struct{ client, server net.Conn } // to be read after the return of Handle
-}
-
-// wrapListener passes every accepted connection through wrap.
-type wrapListener struct {
-	net.Listener
-	wrap func(net.Conn) net.Conn
-}
-
-func (l wrapListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
+	socks5, err := New(opts)
 	if err != nil {
-		return nil, err
+		t.Fatalf("new: %v", err)
 	}
-	return l.wrap(conn), nil
+
+	ls, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ls.Close() })
+
+	go func() {
+		for {
+			conn, err := ls.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				socks5.Handle(conn, nil)
+			}()
+		}
+	}()
+
+	return ls.Addr().String()
 }
 
-// open starts the session, nothing has been sent yet.
-func (r relaying) open(t *testing.T) *relayed {
+// dialThroughProxy connects to target by the CONNECT command without authentication.
+func dialThroughProxy(t *testing.T, proxy string, target *net.TCPAddr) *net.TCPConn {
 	t.Helper()
-	res := &relayed{}
 
-	holdServer := func(conn net.Conn) net.Conn {
-		res.held.server = conn
-		if r.server != nil {
-			return r.server(conn)
-		}
-		return conn
+	conn, err := net.Dial("tcp", proxy)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
 	}
-	r.opts.Connect = func(_ int, addr []byte, port int) (net.Conn, error) {
-		conn, err := net.DialTCP("tcp", nil, &net.TCPAddr{IP: addr, Port: port})
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+	exchange := func(request []byte, replySize int) []byte {
+		if _, err := conn.Write(request); err != nil {
+			t.Fatalf("write to proxy: %v", err)
+		}
+		reply := make([]byte, replySize)
+		if _, err := io.ReadFull(conn, reply); err != nil {
+			t.Fatalf("read from proxy: %v", err)
+		}
+		return reply
+	}
+
+	exchange([]byte{protoVersion, 1, uint8(typeNoAuth)}, 2)
+
+	request := []byte{protoVersion, uint8(connect), 0, uint8(ipv4)}
+	request = append(request, target.IP.To4()...)
+	request = append(request, byte(target.Port>>8), byte(target.Port))
+	if reply := exchange(request, 10); reply[1] != uint8(succeeded) {
+		t.Fatalf("connect status: %d", reply[1])
+	}
+
+	return conn.(*net.TCPConn)
+}
+
+// A client may close its connection right after sending. Everything it has sent
+// must reach the remote server, even if the server reads slower than the client writes.
+func TestConnect_deliversAllDataAfterClientClose(t *testing.T) {
+	const total = 16 << 20
+
+	ls, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ls.Close()
+
+	type result struct {
+		n   int64
+		err error
+	}
+	received := make(chan result, 1)
+
+	go func() {
+		conn, err := ls.Accept()
 		if err != nil {
-			return nil, err
+			received <- result{err: err}
+			return
 		}
-		return holdServer(conn), nil
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+		time.Sleep(300 * time.Millisecond) // let the buffers fill up
+		n, err := io.Copy(io.Discard, conn)
+		received <- result{n, err}
+	}()
+
+	proxy := startProxy(t, Options{AllowNoAuth: true})
+	client := dialThroughProxy(t, proxy, ls.Addr().(*net.TCPAddr))
+
+	if _, err := client.Write(make([]byte, total)); err != nil {
+		t.Fatalf("client write: %v", err)
 	}
-	r.opts.Listen = func() (net.Listener, error) {
-		ls, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
-		}
-		return wrapListener{ls, holdServer}, nil
+	if err := client.Close(); err != nil {
+		t.Fatalf("client close: %v", err)
 	}
 
-	ctx := r.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	res.session = startSession(t, with(ctx, newSOCKS5(t, r.opts)), func(conn net.Conn) io.ReadWriteCloser {
-		res.held.client = conn
-		if r.client != nil {
-			return r.client(conn)
-		}
-		return conn
-	})
-	return res
-}
-
-// start brings the session to relaying.
-func (r relaying) start(t *testing.T) *relayed {
-	t.Helper()
-	res := r.open(t)
-	res.greet()
-	res.server = res.relay(r.command).(*net.TCPConn)
-	return res
-}
-
-// ends returns the end that finishes sending and the other one.
-func (r *relayed) ends(clientFirst bool) (first, second *net.TCPConn) {
-	if clientFirst {
-		return r.client.(*net.TCPConn), r.server
-	}
-	return r.server, r.client.(*net.TCPConn)
-}
-
-// expectHeldClosed checks that Handle has returned and that the proxy has closed both connections.
-func (r *relayed) expectHeldClosed() []error {
-	r.t.Helper()
-	errs := r.expectReturn()
-	for name, conn := range map[string]net.Conn{"client": r.held.client, "remote server": r.held.server} {
-		if err := conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-			r.t.Errorf("the connection to the %s is still open after the return", name)
-		}
-	}
-	return errs
-}
-
-// expectNormalEnd is expectHeldClosed for a session that has not failed.
-func (r *relayed) expectNormalEnd() {
-	r.t.Helper()
-	if errs := r.expectHeldClosed(); len(errs) > 0 {
-		r.t.Errorf("onError got %q, want no call", errs)
+	got := <-received
+	if got.err != nil || got.n != total {
+		t.Fatalf("remote received %d of %d bytes, err: %v", got.n, total, got.err)
 	}
 }
 
-// forEachRelaying runs the test in parallel after CONNECT and BIND, with the idle limit and without it.
-// Without it the library may relay TCP connections in another way.
-func forEachRelaying(t *testing.T, test func(t *testing.T, r relaying)) {
-	t.Helper()
-	for commandName, command := range map[string]commandType{"CONNECT": connect, "BIND": bind} {
-		for limitName, limit := range map[string]time.Duration{"idle limit": 0, "no idle limit": -1} {
-			t.Run(commandName+", "+limitName, func(t *testing.T) {
-				t.Parallel()
-				test(t, relaying{command: command, opts: Options{IdleTimeout: limit}})
-			})
-		}
-	}
-}
+// The tests TestHalfClose_* hold the promises about a side, the client or the remote server, that ends its sending
+// direction while the session relays data: it has nothing more to send (a TCP FIN), but it can still read.
+// Source of all of them: issue #7. "Follows" and "chosen by the agents" in their comments refer to it.
 
 // forEachFirst runs the test for the client and for the remote server as the side that finishes sending first.
 func forEachFirst(t *testing.T, test func(t *testing.T, clientFirst bool)) {
 	t.Helper()
 	t.Run("client first", func(t *testing.T) { test(t, true) })
 	t.Run("remote server first", func(t *testing.T) { test(t, false) })
-}
-
-// pattern returns data in which a lost, doubled or moved portion is visible.
-func pattern(size int) []byte {
-	data := make([]byte, size)
-	for i := range data {
-		data[i] = byte(i % 251)
-	}
-	return data
-}
-
-// endingConn is a connection that can end its sending direction.
-type endingConn interface {
-	net.Conn
-	CloseWrite() error
-}
-
-// sendAndEnd sends data and ends the sending direction. It may run in its own goroutine.
-func sendAndEnd(conn endingConn, data []byte) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(patience))
-	if _, err := conn.Write(data); err != nil {
-		return err
-	}
-	return conn.CloseWrite()
-}
-
-// expectStream checks that conn gets exactly want and then the end of the stream.
-func expectStream(t *testing.T, conn net.Conn, want []byte) {
-	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(patience))
-	got, err := io.ReadAll(conn)
-	if err != nil {
-		t.Fatalf("got %d of %d bytes and then %v, want the end of the stream", len(got), len(want), err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("got %d bytes that differ from the %d sent ones", len(got), len(want))
-	}
 }
 
 // endFirst lets the first side finish sending and checks that the second one learns it.
@@ -346,19 +271,6 @@ func TestHalfClose_bothSidesAtTheSameTime(t *testing.T) {
 	})
 }
 
-// truncated reports the end of the stream as a failure, as tls.Conn does without a closing message.
-type truncated struct{ ending }
-
-func truncate(c net.Conn) truncated { return truncated{ending{c, c.(*net.TCPConn).CloseWrite}} }
-
-func (c truncated) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if err == io.EOF { //nolint
-		err = io.ErrUnexpectedEOF
-	}
-	return n, err
-}
-
 // If relaying fails in one direction, which is anything but the end of the stream, the session ends without waiting
 // for the other direction or for IdleTimeout: both connections are closed, and Handle returns. This also holds if one
 // side has finished sending before.
@@ -418,12 +330,6 @@ func TestHalfClose_failureEndsSession(t *testing.T) {
 			}
 		})
 	}
-}
-
-// reset breaks the connection, the peer gets no end of the stream.
-func reset(conn *net.TCPConn) {
-	_ = conn.SetLinger(0)
-	_ = conn.Close()
 }
 
 // One side ends its sending direction, but the connection to the other side cannot end only its sending direction:
@@ -547,59 +453,6 @@ func TestHalfClose_endOfContextStopsSession(t *testing.T) {
 			expectClosed(t, "side that has finished sending", first)
 		})
 	})
-}
-
-// maskGSSAPI accepts every client and protects data by a mask, so data that bypasses it is visible.
-type maskGSSAPI struct{}
-
-func (maskGSSAPI) AcceptContext([]byte) (bool, []byte, error)      { return true, []byte("accepted"), nil }
-func (maskGSSAPI) AcceptProtectionLevel(level byte) (byte, error)  { return level, nil }
-func (maskGSSAPI) Encode(data []byte) (output []byte, err error)   { return mask(data), nil }
-func (maskGSSAPI) Decode(token []byte) (payload []byte, err error) { return mask(token), nil }
-
-func mask(data []byte) []byte {
-	res := make([]byte, len(data))
-	for i, b := range data {
-		res[i] = b ^ 0x55
-	}
-	return res
-}
-
-func gssMessage(messageType uint8, token []byte) []byte {
-	return append([]byte{subnVersion, messageType, byte(len(token) >> 8), byte(len(token))}, token...)
-}
-
-// receiveGSS reads messages from the client's end until they have brought size bytes of data.
-func (s *session) receiveGSS(messageType uint8, size int) []byte {
-	s.t.Helper()
-	var data []byte
-	for len(data) < size {
-		head := s.receive(4)
-		if head[0] != subnVersion || head[1] != messageType {
-			s.t.Fatalf("head of a GSSAPI message: %v", head)
-		}
-		data = append(data, mask(s.receive(int(head[2])<<8|int(head[3])))...)
-	}
-	return data
-}
-
-// greetGSS authenticates the client by GSSAPI.
-func (s *session) greetGSS() {
-	s.t.Helper()
-	s.send(protoVersion, 1, uint8(typeGSSAPI))
-	if got := s.receive(2); !bytes.Equal(got, []byte{protoVersion, uint8(typeGSSAPI)}) {
-		s.t.Fatalf("reply to the greeting: %v", got)
-	}
-	s.send(gssMessage(gssAuthentication, []byte("token"))...)
-	s.receiveGSS(gssAuthentication, 1)
-	s.send(gssMessage(gssProtection, mask([]byte{1}))...)
-	s.receiveGSS(gssProtection, 1)
-}
-
-// sendGSSCommand sends a command after greetGSS.
-func (s *session) sendGSSCommand(command []byte) {
-	s.t.Helper()
-	s.send(gssMessage(gssEncapsulation, mask(command))...)
 }
 
 // startGSS brings a session with GSSAPI authentication to relaying after CONNECT.
