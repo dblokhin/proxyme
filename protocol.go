@@ -187,7 +187,7 @@ func authenticate(state *state) (transition, error) {
 	}
 
 	// Hijacks client conn (reason: protocol flow might consider encapsulation).
-	// For example GSSAPI encapsulates the traffic intro gssapi protocol messages.
+	// For example GSSAPI encapsulates the traffic into gssapi protocol messages unless level 0 is agreed.
 	// Package user can encapsulate traffic into whatever he wants using Connect method.
 	state.conn = conn
 

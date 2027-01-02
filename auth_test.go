@@ -221,3 +221,60 @@ func Test_gssRound(t *testing.T) {
 		})
 	}
 }
+
+// The level that AcceptProtectionLevel returns selects the connection for the rest of the session, not the offered one.
+func Test_gssapiAuth_auth_connection(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		offered, agreed byte
+	}
+	type mockSet struct {
+		conn   *MockConn
+		gssapi *MockGSSAPI
+	}
+	setup := func(t *testing.T, args args) mockSet {
+		ctrl := gomock.NewController(t)
+		ms := mockSet{NewMockConn(ctrl), NewMockGSSAPI(ctrl)}
+		expectData(ms.conn, append(gssMessage(gssAuthentication, nil), gssMessage(gssProtection, []byte("in"))...))
+		gomock.InOrder(
+			ms.gssapi.EXPECT().AcceptContext(gomock.Any()).Return(true, nil, nil),
+			ms.conn.EXPECT().Write([]byte{1, gssAuthentication, 0, 0}).Return(4, nil),
+			ms.gssapi.EXPECT().Decode([]byte("in")).Return([]byte{args.offered}, nil),
+			ms.gssapi.EXPECT().AcceptProtectionLevel(args.offered).Return(args.agreed, nil),
+			ms.gssapi.EXPECT().Encode([]byte{args.agreed}).Return([]byte("out"), nil),
+			ms.conn.EXPECT().Write([]byte{1, gssProtection, 0, 3, 'o', 'u', 't'}).Return(7, nil),
+		)
+		return ms
+	}
+	plain := func(t *testing.T, ms mockSet, got io.ReadWriteCloser) {
+		require.Same(t, ms.conn, got)
+	}
+	encapsulated := func(t *testing.T, ms mockSet, got io.ReadWriteCloser) {
+		require.IsType(t, &gssConn{}, got)
+		require.Same(t, ms.conn, got.(*gssConn).raw)
+	}
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T, args args) mockSet
+		check      func(t *testing.T, ms mockSet, got io.ReadWriteCloser)
+	}{
+		"2 offered, 0 agreed":   {args{2, 0}, setup, plain},
+		"0 offered, 0 agreed":   {args{0, 0}, setup, plain},
+		"0 offered, 1 agreed":   {args{0, 1}, setup, encapsulated},
+		"1 offered, 255 agreed": {args{1, 255}, setup, encapsulated},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t, tt.args)
+			svc := gssapiAuth{gssapi: func() (GSSAPI, error) { return ms.gssapi, nil }}
+
+			got, gotErr := svc.auth(ms.conn)
+			require.NoError(t, gotErr)
+			tt.check(t, ms, got)
+		})
+	}
+}

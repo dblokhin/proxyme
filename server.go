@@ -74,8 +74,18 @@ type GSSAPI interface {
 	//         3 selective per-message integrity or confidentiality based on
 	//           local client and server configurations
 	//
-	// Also lvl can be 0 meaning no protection. Returns security
-	//   context protection level which it agrees to.
+	// lvl is the level that the client offers, it can also be 0. The returned level is the agreed one, and only it
+	// decides how the session goes on after the client has got it, in any case through Encode:
+	//   - 0 means no protection. The command, the replies and the data of both directions are in plain text, and
+	//     Encode and Decode are not called any more.
+	//   - Any other value means that all of this is encapsulated by Encode and Decode.
+	//
+	// An implementation that demands protection has to return an error for a level that is too low. To return
+	// the level that the client offers leaves the decision to the client.
+	//
+	// RFC 1961 does not know level 0, it is needed for curl. curl offers 1 or 2 if its mechanism can protect data, and
+	// nevertheless works only if the returned level is 0. So to serve curl, return 0 for these offers too. This
+	// takes the protection from every other client that gets the same answer.
 	AcceptProtectionLevel(lvl byte) (byte, error)
 
 	// The token is produced by encapsulating an octet containing the

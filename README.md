@@ -11,16 +11,19 @@ This project is currently **active** and maintained. We aim to continually impro
 Feedback and contributions are greatly appreciated!
 
 ## Features
-| Specification                   | Supported                                                    | Not supported     |
-|---------------------------------|--------------------------------------------------------------|-------------------|
-| RFC 1928, SOCKS5                | CONNECT, BIND; IPv4 and IPv6 addresses, domain names         | UDP ASSOCIATE     |
-| RFC 1929, username and password | the whole method, your function checks the credentials       |                   |
-| RFC 1961, GSSAPI                | the negotiation and the encapsulation of everything after it | protection of UDP |
+| Specification                   | Supported                                                                                               | Not supported     |
+|---------------------------------|---------------------------------------------------------------------------------------------------------|-------------------|
+| RFC 1928, SOCKS5                | CONNECT, BIND; IPv4 and IPv6 addresses, domain names                                                    | UDP ASSOCIATE     |
+| RFC 1929, username and password | the whole method, your function checks the credentials                                                  |                   |
+| RFC 1961, GSSAPI                | the negotiation and, unless level 0 (no protection) is agreed, the encapsulation of everything after it | protection of UDP |
 
 - A client that asks for UDP ASSOCIATE gets the reply "command not supported". The command may be implemented in
   the future.
 - For GSSAPI the package reads and writes the messages of RFC 1961. The security mechanism itself, such as Kerberos,
   and the protection of the data are the work of your implementation of the `GSSAPI` interface, the package has none.
+- If `AcceptProtectionLevel` of your `GSSAPI` returns 0, everything after the authentication is in plain text. RFC 1961
+  does not know this level, curl needs it. To demand protection, return an error for a level that is too low, not
+  the level that the client offers.
 - Functions of your own can make the connection for [CONNECT](#connect) and provide the listener for [BIND](#bind).
 - Every phase of a session has a [time limit](#time-limits-and-stopping) by default, and a context can stop a session
   at any moment.

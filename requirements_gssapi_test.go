@@ -698,7 +698,6 @@ func TestGSSProtection_clientGetsAgreedLevel(t *testing.T) {
 	}{
 		"3, agreed 1": {args{3, 1}},
 		"3, agreed 2": {args{3, 2}},
-		"1, agreed 0": {args{1, 0}},
 		"1, agreed 2": {args{1, 2}},
 		"2, agreed 2": {args{2, 2}},
 	}
