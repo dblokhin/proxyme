@@ -70,7 +70,8 @@ func main() {
 
 		// Handle closes conn
 		go socks5.Handle(conn, func(err error) {
-			log.Printf("%s: %v", conn.RemoteAddr(), err)
+			// %q, because the error may contain a domain name that the client has sent, with a line break in it
+			log.Printf("%s: %q", conn.RemoteAddr(), err)
 		})
 	}
 }
@@ -97,6 +98,40 @@ offers several enabled methods, the server uses the first of them in this order,
   If `GSSAPI` is enabled, it is chosen for them and they fail, also if `AllowNoAuth` is on. Such a client must not
   offer GSSAPI, for curl with a username and password this is the option `--socks5-basic`.
 
+### Rules for each client
+The functions of `Options` do not get the client as an argument. For rules that depend on the client call `New` for each
+connection. Then the functions serve this client alone and share what they know about it:
+```go
+var user string // set by Authenticate, which always ends before Connect is called
+
+socks5, err := proxyme.New(proxyme.Options{
+	Authenticate: func(username, password []byte) error {
+		if err := authenticate(username, password); err != nil {
+			return err
+		}
+		user = string(username) // a copy
+		return nil
+	},
+	Connect: func(addressType int, addr []byte, port int) (net.Conn, error) {
+		if !allowed(user, conn.RemoteAddr()) {
+			return nil, fmt.Errorf("%w: %q from %s", proxyme.ErrNotAllowed, user, conn.RemoteAddr())
+		}
+		return dial(ctx, addressType, addr, port)
+	},
+})
+```
+
+`authenticate`, `allowed` and `dial` are functions of your program. [example_rules_test.go](example_rules_test.go) is
+the whole program. It shows what they have to care about:
+
+- `authenticate` compares the password in constant time. The username is kept as a copy.
+- `dial` uses the context of the session and has a limit of its own, because `ConnectTimeout` does not apply to
+  a function in `Options.Connect`.
+- Addresses are checked in `Control` of `net.Dialer`. It gets every address after DNS, so a domain name cannot hide
+  a private one.
+- The errors of `net.Dialer` are translated into those of the package, a timeout into `ErrTTLExpired`. For any other
+  error the client gets only "general failure".
+
 ### Time limits and stopping
 Every phase of a session is limited. Zero means the default value, a negative value turns the limit off.
 
@@ -108,6 +143,14 @@ Every phase of a session is limited. Zero means the default value, a negative va
 | `IdleTimeout`      | relaying while no data passes in either direction                          | 1 hour     |
 
 An expired limit is reported to `onError` by an error that matches `os.ErrDeadlineExceeded`.
+
+A limit does not stop a function of your own, it only lets `Handle` return while the function goes on in its goroutine.
+So each function has to limit its own time. This is how long `Handle` waits for it:
+
+| Function                                                         | The wait ends with                      |
+|------------------------------------------------------------------|-----------------------------------------|
+| `Authenticate`, `GSSAPI` and its methods during authentication   | `HandshakeTimeout`, end of the context  |
+| `Connect`, `Listen`                                              | only the end of the context             |
 
 `HandleContext` works as `Handle` and also closes the connections of the session and returns when its context ends:
 ```go
@@ -125,10 +168,15 @@ has cut the session off, for example a deadline that a connection sets itself or
 `onError` gets the first such failure, on whatever side, when the session has ended. If the context or `IdleTimeout` ends
 the session before, `onError` gets only their error.
 
+The text of an error may contain the domain name that the client has sent, with any bytes in it. The name
+`x\nFORGED LINE` with a real line break adds a line to your log if you print the error with `%v`. The package does not
+refuse such names, so escape the error when you write it, for example with `%q` as in the program above.
+
 ### CONNECT
 By default the proxy connects to every destination that it can reach itself, also in its own network. `Options.Connect`
 replaces this, for example to allow only some destinations, to resolve names in another way or to go through a tunnel.
 It has to limit its time itself, and its errors, such as `ErrNotAllowed`, select the reply that the client gets.
+[Rules for each client](#rules-for-each-client) shows such a function.
 
 The connection that it returns may have any local address. If it is not a TCP address with a valid IP, the client gets
 `0.0.0.0:0` in the successful reply.

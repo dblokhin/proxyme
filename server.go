@@ -26,6 +26,8 @@ const (
 // the error. An output that is too long for a message does the same. Later an error of Encode or Decode
 // fails the Write or Read of the client connection: the session ends, onError gets the error, and the client gets
 // no message about it.
+//
+// No limit stops a running method, so each of them has to limit its own time, see Options.
 type GSSAPI interface {
 	// AcceptContext accepts the next authentication token of the client, as gss_accept_sec_context() does, and is
 	// called once for each of them. An implementation keeps the context between the calls: the first one starts with
@@ -99,6 +101,17 @@ type GSSAPI interface {
 // The fields of type time.Duration limit how long the phases of a session may last. Zero means
 // the default value, a negative value turns the limit off. An expired limit is reported to onError
 // of Handle by an error that matches os.ErrDeadlineExceeded.
+//
+// A limit and the end of the context of HandleContext only end the wait for a function of the program: Handle returns,
+// but the function goes on in its own goroutine until it returns by itself. So each of these functions has to limit
+// its own time. The wait for them is limited by:
+//   - HandshakeTimeout and the context for Authenticate, for the function GSSAPI and for the methods of the object that
+//     it returns, as long as the client authenticates
+//   - only the context for Connect and Listen
+//
+// The functions do not get the client as an argument. For rules that depend on the client call New for each
+// connection: Authenticate keeps a copy of the username in a variable, and Connect reads it there. Authenticate has
+// always returned before Connect is called, so this needs no lock. The example RulesForEachClient shows it.
 type Options struct {
 	// AllowNoAuth if set to true, enables the 'NO AUTHENTICATION REQUIRED' method,
 	// allowing clients to connect without authentication. It lets in every client that offers this method and
@@ -108,7 +121,7 @@ type Options struct {
 
 	// Authenticate If provided, enables USERNAME/PASSWORD authentication. This function
 	// checks user credentials and returns an error if authentication fails, causing the
-	// client to receive a DENIED status.
+	// client to receive a DENIED status. Compare the password in constant time, and copy the username to keep it.
 	// OPTIONAL, default disabled.
 	Authenticate func(username, password []byte) error
 
@@ -137,7 +150,8 @@ type Options struct {
 	// with 0.0.0.0:0, and the session goes on as usual.
 	//
 	// Connect SHOULD return one the following errors: ErrNotAllowed, ErrHostUnreachable, ErrNetworkUnreachable,
-	// ErrConnectionRefused, ErrTTLExpired. According to this errors Server responds corresponding reply status:
+	// ErrConnectionRefused, ErrTTLExpired. Errors of net.Dialer are none of them, so a function that uses it has to
+	// translate them, a timeout into ErrTTLExpired. According to this errors Server responds corresponding reply status:
 	//  o  X'00' succeeded  <- Connect returns no errors
 	//  o  X'01' general SOCKS server failure <- Connect returns other errors
 	//  o  X'02' connection not allowed by ruleset
@@ -148,6 +162,9 @@ type Options struct {
 	//
 	// The default connect reports its failures by the same errors: ErrHostUnreachable also if a domain name cannot be
 	// resolved, ErrTTLExpired if the system gives up because nobody answers.
+	//
+	// To forbid addresses, check them in Control of net.Dialer: it gets the address after DNS, while a check of addr
+	// does not see where a domain name leads.
 	//
 	// addressType here is type of addr in terms of SOCKS5 RFC1928, it's guarantee that value will be on of those:
 	// o  ATYP   address type of following address
@@ -366,6 +383,9 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
+//	         The text of the error may contain the domain name that the client has sent, with any bytes in it,
+//	         also a line break that forges a line of the log. Whoever writes the log has to escape it,
+//	         for example by the verb %q.
 //	         Until relaying begins, a client that leaves between two messages of the protocol is
 //	         reported by an error that matches io.EOF, a client that leaves inside a message by
 //	         one that matches io.ErrUnexpectedEOF. While data is relayed, a side that leaves is not reported.
