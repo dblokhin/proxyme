@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -77,10 +79,14 @@ type SOCKS5 struct {
 	// a custom one (Options.Connect) knows nothing about ctx.
 	connect func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error)
 
+	// resolve returns the addresses of a domain name for BIND command. Any error of it means that the name
+	// has no address. It is not called for a name that is an address in text form. The end of ctx interrupts it.
+	resolve func(ctx context.Context, name string) ([]net.IP, error)
+
 	// Time limits. New applies the defaults, so here zero and negative values mean no limit.
 	handshakeTimeout time.Duration
 	connectTimeout   time.Duration // limits connect; no limit if Options.Connect is specified
-	bindTimeout      time.Duration
+	bindTimeout      time.Duration // limits resolve, then anew the wait for the peer
 	idleTimeout      time.Duration
 }
 
@@ -220,12 +226,8 @@ func runConnect(state *state) (transition, error) {
 	addr := state.command.addr
 	port := int(state.command.port)
 
-	// unlike the context of the session, this one has no deadline of its own:
-	// it ends only after await has given up, so the dial never reports the end by itself
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	conn, err := await(state, newLimit("connect", state.opts.connectTimeout), func() (net.Conn, error) {
+	limit := newLimit("connect", state.opts.connectTimeout)
+	conn, err := awaitContext(state, limit, func(ctx context.Context) (net.Conn, error) {
 		return state.opts.connect(ctx, addrType, addr, port)
 	})
 	if err != nil {
@@ -325,7 +327,66 @@ func parseAddress(addr net.Addr) (addressType, net.IP, int, error) {
 	return ipv6, tcp.IP, tcp.Port, nil
 }
 
+// peers are the addresses from which BIND accepts a connection. An unspecified address (0.0.0.0 or ::)
+// stands for any address.
+type peers []net.IP
+
+// expectedPeers returns the peers that the client has named in its command.
+func expectedPeers(state *state) (peers, error) {
+	if state.command.addressType != domainName {
+		return peers{state.command.addr}, nil
+	}
+
+	name := string(state.command.addr)
+	if addr, err := netip.ParseAddr(name); err == nil {
+		return peers{addr.AsSlice()}, nil
+	}
+
+	limit := newLimit("bind: resolve", state.opts.bindTimeout)
+	addrs, err := awaitContext(state, limit, func(ctx context.Context) ([]net.IP, error) {
+		return state.opts.resolve(ctx, name)
+	})
+	if interrupted(err) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHostUnreachable, err)
+	}
+
+	// only the client may allow any address, not an answer of the DNS: filtering resolvers answer 0.0.0.0
+	addrs = slices.DeleteFunc(slices.Clone(addrs), net.IP.IsUnspecified)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%w: %q has no address", ErrHostUnreachable, name)
+	}
+
+	return addrs, nil
+}
+
+func (p peers) include(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+
+	return slices.ContainsFunc(p, func(ip net.IP) bool {
+		return ip.IsUnspecified() || ok && ip.Equal(tcp.IP)
+	})
+}
+
+// accept returns the first connection from one of the peers and closes the others.
+func (p peers) accept(ls net.Listener) (net.Conn, error) {
+	for {
+		conn, err := ls.Accept()
+		if err != nil || p.include(conn.RemoteAddr()) {
+			return conn, err
+		}
+		_ = conn.Close()
+	}
+}
+
 func defaultBind(state *state) (transition, error) {
+	expected, err := expectedPeers(state)
+	if err != nil {
+		return reject(state, hostUnreachable, fmt.Errorf("bind peer: %w", err))
+	}
+
 	ls, err := await(state, nil, state.opts.listen)
 	if err != nil {
 		return reject(state, sockFailure, fmt.Errorf("listen: %w", err))
@@ -352,7 +413,9 @@ func defaultBind(state *state) (transition, error) {
 	}
 
 	// accept connection
-	conn, err := await(state, newLimit("bind", state.opts.bindTimeout), ls.Accept)
+	conn, err := await(state, newLimit("bind", state.opts.bindTimeout), func() (net.Conn, error) {
+		return expected.accept(ls)
+	})
 	if err != nil {
 		return reject(state, sockFailure, fmt.Errorf("listen accept: %w", err))
 	}
@@ -397,6 +460,11 @@ func defaultConnect(ctx context.Context, addressType int, addr []byte, port int)
 	}
 
 	return conn, nil
+}
+
+// defaultResolve resolves the name with the resolver of the system.
+func defaultResolve(ctx context.Context, name string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", name)
 }
 
 // buildDialAddress returns address in net.Dial format from SOCKS5 details.

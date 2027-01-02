@@ -1,6 +1,7 @@
 package proxyme
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -98,6 +99,15 @@ func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
 	case <-expired:
 		return none, fmt.Errorf("%s: %w", limit.phase, errExpired)
 	}
+}
+
+// awaitContext is await for an op that the end of its context interrupts. Unlike the context of the session,
+// this one has no deadline of its own: it ends only after await has returned, so op never reports the end itself.
+func awaitContext[T any](state *state, limit *limit, op func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	return await(state, limit, func() (T, error) { return op(ctx) })
 }
 
 // activity extends the limit whenever bytes pass.

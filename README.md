@@ -17,7 +17,10 @@ with the exception of the UDP ASSOCIATE command, which may be implemented in the
 
 - **CONNECT command**: Standard command for connecting to a destination server.
 - **Custom CONNECT**: Allows creating customs tunnels to destination server.
-- **BIND command**: Allows incoming connections on a specified IP and port.
+- **BIND command**: Allows an incoming connection from the host that the client has named in its request.
+  The IP address of the peer is compared, its port is not. Connections from other addresses are closed while BIND goes
+  on waiting. The address `0.0.0.0` or `::` turns the check off for this request. A domain name is resolved by the proxy
+  itself with the resolver of the system, also if `Connect` is specified.
 - **AUTH support**:
     - No authentication (anonymous access);
     - Username/Password authentication (rfc1929);
@@ -51,7 +54,7 @@ Every phase of a session is limited. Zero means the default value, a negative va
 |--------------------|----------------------------------------------------------------------------|------------|
 | `HandshakeTimeout` | greeting, authentication and command together; accepting each reply to it  | 30 seconds |
 | `ConnectTimeout`   | connecting to the remote server, unless `Connect` is specified             | 30 seconds |
-| `BindTimeout`      | waiting for the incoming connection of BIND                                | 2 minutes  |
+| `BindTimeout`      | waiting for the expected peer of BIND; before that, resolving its name     | 2 minutes  |
 | `IdleTimeout`      | relaying while no data passes in either direction                          | 1 hour     |
 
 An expired limit is reported to `onError` by an error that matches `os.ErrDeadlineExceeded`.
