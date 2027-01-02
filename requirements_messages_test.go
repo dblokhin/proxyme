@@ -322,10 +322,11 @@ func TestWholeMessage_commandReplyInOneWrite(t *testing.T) {
 	t.Parallel()
 	testCommandReplies(t, noLogin)
 	testCommandReplies(t, passwordLogin)
+	testCommandReplies(t, plainGSSLogin(0)) // what follows it is in plain text, see requirements_gssapi_level_test.go
 }
 
-// A client that has authenticated by GSSAPI gets each reply to a command in exactly one encapsulated message, and this
-// in one call of Write.
+// A client that has authenticated by GSSAPI with another agreed protection level than 0 gets each reply to a command in
+// exactly one encapsulated message, and this in one call of Write.
 // Reason: some clients expect the whole reply in one read, and a read gives them the data of one message.
 // Source: follows.
 func TestWholeMessage_commandReplyInOneGSSAPIMessage(t *testing.T) {

@@ -1109,8 +1109,17 @@ var (
 		{gssMessage(gssProtection, mask([]byte{1})), gssMessage(gssProtection, mask([]byte{1}))},
 	}}
 
-	allLogins = []login{noLogin, passwordLogin, longestLogin, gssLogin}
+	allLogins = []login{noLogin, passwordLogin, longestLogin, gssLogin, plainGSSLogin(0)}
 )
+
+// plainGSSLogin is a login by GSSAPI where the client offers the protection level and the server agrees to 0, so that what
+// follows is in plain text. maskGSSAPI agrees to 0 only if the client offers it.
+func plainGSSLogin(offered byte) login {
+	return login{name: fmt.Sprintf("GSSAPI, level %d offered, 0 agreed", offered), exchanges: append(
+		slices.Clone(gssLogin.exchanges[:2]),
+		exchange{gssMessage(gssProtection, mask([]byte{offered})), gssMessage(gssProtection, mask([]byte{0}))},
+	)}
+}
 
 // greeting offers the given number of methods. Nobody knows them except for the last one.
 func greeting(methods int, last byte) []byte {
