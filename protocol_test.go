@@ -627,6 +627,14 @@ func Test_failCommand(t *testing.T) {
 			name: "network error",
 			args: args{
 				state: &state{
+					command: commandRequest{
+						version:     5,
+						commandType: connect,
+						rsv:         0,
+						addressType: ipv4,
+						addr:        []byte{192, 0, 2, 7},
+						port:        80,
+					},
 					status: notSupported,
 					conn: fakeRWCloser{
 						fnWrite: func(p []byte) (n int, err error) {
