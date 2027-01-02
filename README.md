@@ -3,59 +3,87 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/dblokhin/proxyme)](https://goreportcard.com/report/github.com/dblokhin/proxyme)
 [![GoDoc](https://godoc.org/github.com/dblokhin/proxyme?status.svg)](https://godoc.org/github.com/dblokhin/proxyme)
 
-This is an efficient and lightweight implementation of a SOCKS5 Proxy written in pure Go (Golang) without any
-dependencies, only its own tests have some. The proxy supports key features like CONNECT, BIND, and AUTH (both with
-and without username/password authentication, and GSSAPI SOCKS5 authentication flow).
+Proxyme is a Go package for the server side of SOCKS5. Your program accepts the connections, the package carries
+the session of each client. It is written in pure Go and has no dependencies, only its own tests have some.
 
 ## Project Status
 This project is currently **active** and maintained. We aim to continually improve its performance and feature set. 
 Feedback and contributions are greatly appreciated!
 
 ## Features
-This project fully implements all the requirements outlined in the specifications of RFC 1928, RFC 1929, and RFC 1961,
-with the exception of the UDP ASSOCIATE command, which may be implemented in the future.
+| Specification                   | Supported                                                    | Not supported     |
+|---------------------------------|--------------------------------------------------------------|-------------------|
+| RFC 1928, SOCKS5                | CONNECT, BIND; IPv4 and IPv6 addresses, domain names         | UDP ASSOCIATE     |
+| RFC 1929, username and password | the whole method, your function checks the credentials       |                   |
+| RFC 1961, GSSAPI                | the negotiation and the encapsulation of everything after it | protection of UDP |
 
-- **CONNECT command**: Standard command for connecting to a destination server.
-- **Custom CONNECT**: Allows creating customs tunnels to destination server. The connection may have any local address:
-  if it is not a TCP address with a valid IP, the client gets `0.0.0.0:0` in the successful reply.
-- **BIND command**: Allows an incoming connection from the host that the client has named in its request.
-  The IP address of the peer is compared, its port is not, so the request may also name port 0. Connections from other
-  addresses are closed while BIND goes on waiting. The address `0.0.0.0` or `::` turns the check off for this request.
-  A domain name is resolved by the proxy itself with the resolver of the system, also if `Connect` is specified.
-- **Replies to refused commands**: a client whose command cannot be carried out, for example because of an unknown
-  address type, gets a reply with the reason. The documentation of `Handle` lists the reasons and their order.
-- **AUTH support**:
-    - No authentication (anonymous access);
-    - Username/Password authentication (rfc1929);
-    - GSSAPI SOCKS5 protocol flow (rfc1961);
-    - Several methods can be enabled together, see
-      [Choice of the authentication method](#choice-of-the-authentication-method).
-- Custom BIND command (bind callback).
-- **Time limits**: handshake, connect, BIND and idle sessions are limited by default.
-- **Context support**: a session can be stopped at any moment.
-- **Half-close**: one side can finish sending and still receive the rest of the answer.
+- A client that asks for UDP ASSOCIATE gets the reply "command not supported". The command may be implemented in
+  the future.
+- For GSSAPI the package reads and writes the messages of RFC 1961. The security mechanism itself, such as Kerberos,
+  and the protection of the data are the work of your implementation of the `GSSAPI` interface, the package has none.
+- Functions of your own can make the connection for [CONNECT](#connect) and provide the listener for [BIND](#bind).
+- Every phase of a session has a [time limit](#time-limits-and-stopping) by default, and a context can stop a session
+  at any moment.
+- One side can [finish sending](#finishing-in-one-direction) and still receive the rest of the answer.
+- A client whose command cannot be carried out gets a reply with the reason. The documentation of `Handle` lists
+  the reasons and their order.
 
 ## Getting Started
-### Golang package usage
+The package needs Go 1.26 or newer:
+```sh
+go get github.com/dblokhin/proxyme
+```
+
+This program is a proxy for many clients at once:
 ```go
+package main
+
+import (
+	"log"
+	"net"
+	"time"
+
+	"github.com/dblokhin/proxyme"
+)
+
 func main() {
-	opts := Options{
-		AllowNoAuth: true,
+	socks5, err := proxyme.New(proxyme.Options{
+		AllowNoAuth: true, // everybody who reaches the address below may use the proxy
+	})
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	socks5, _ := New(opts)
-	ls, _ := net.Listen("tcp", ":1080")
-	
+	ls, err := net.Listen("tcp", "127.0.0.1:1080")
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	for {
-		conn, _ := ls.Accept()   	// accept new client connection
-		socks5.Handle(conn, nil) 	// run socks5 over client connection
+		conn, err := ls.Accept()
+		if err != nil {
+			// for example too many open files: the sessions that are running go on
+			log.Printf("accept: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		// Handle closes conn
+		go socks5.Handle(conn, func(err error) {
+			log.Printf("%s: %v", conn.RemoteAddr(), err)
+		})
 	}
 }
 ```
 
-### Choice of the authentication method
-`GSSAPI`, `Authenticate` and `AllowNoAuth` of `Options` enable the methods. If a client offers several enabled methods,
-the server uses the first of them in this order, whatever the order of the client is:
+Try it with `curl --socks5 127.0.0.1:1080 https://example.com`.
+
+The program listens only on the local machine, because it lets in everybody. Before you open it to a network, enable
+[authentication](#authentication) and turn `AllowNoAuth` off.
+
+### Authentication
+`GSSAPI`, `Authenticate` and `AllowNoAuth` of `Options` enable the methods, at least one of them is required. If a client
+offers several enabled methods, the server uses the first of them in this order, whatever the order of the client is:
 
 1. GSSAPI
 2. Username/Password
@@ -86,7 +114,36 @@ An expired limit is reported to `onError` by an error that matches `os.ErrDeadli
 socks5.HandleContext(ctx, conn, onError)
 ```
 
-### The address that BIND reports
+### Closing the connection and errors
+The client connection belongs to `Handle`: when `Handle` or `HandleContext` returns, it is closed, whatever has ended
+the session. A client that is refused gets its reply before. Closing the connection once more after the return does
+no harm.
+
+`onError` gets what has gone wrong, `nil` in its place turns the reports off. While data is relayed, a client or a server
+that is just gone, for example after a reset of the connection, is an ordinary end and is not reported. Any other failure
+has cut the session off, for example a deadline that a connection sets itself or a GSSAPI message that cannot be decoded.
+`onError` gets the first such failure, on whatever side, when the session has ended. If the context or `IdleTimeout` ends
+the session before, `onError` gets only their error.
+
+### CONNECT
+By default the proxy connects to every destination that it can reach itself, also in its own network. `Options.Connect`
+replaces this, for example to allow only some destinations, to resolve names in another way or to go through a tunnel.
+It has to limit its time itself, and its errors, such as `ErrNotAllowed`, select the reply that the client gets.
+
+The connection that it returns may have any local address. If it is not a TCP address with a valid IP, the client gets
+`0.0.0.0:0` in the successful reply.
+
+### BIND
+BIND lets the client receive one connection from a peer. It is off until `Options.Listen` provides the listener, and
+a client that asks for it then gets the reply "not allowed".
+
+#### The expected peer
+Only the host that the client has named in its request may connect. The IP address of the peer is compared, its port is
+not, so the request may also name port 0. Connections from other addresses are closed while BIND goes on waiting.
+The address `0.0.0.0` or `::` turns the check off for this request. A domain name is resolved by the proxy itself with
+the resolver of the system, also if `Connect` is specified.
+
+#### The address that BIND reports
 The first reply to BIND tells the client where the peer has to connect. It names the address that `Addr()` of
 the listener from `Options.Listen` returns, unchanged. This has to be an address that the peer can connect to: the proxy
 neither checks nor replaces it.
@@ -107,7 +164,7 @@ func (l externalListener) Addr() net.Addr {
 ```
 - If NAT changes the port, `Addr()` has to name the external port and not the one of the listener.
 
-### Waiting for the peer of BIND
+#### Waiting for the peer
 The listener is closed as soon as the expected peer is accepted. It is also closed, together with the client connection,
 when the client leaves while BIND waits: the proxy reads from the client during the wait, and `onError` gets the error
 of this read, `io.EOF` for an ordinary end. When BIND fails after its first reply for another reason, the client gets
@@ -144,18 +201,10 @@ by 30 seconds, unless `IdleTimeout` or the context ends it earlier. Dropped data
 
 If the connection to the client fails, the session ends at once.
 
-A client or a server that is just gone, for example after a reset of the connection, is an ordinary end and is not
-reported. Any other failure has cut the session off, for example a deadline that a connection sets itself or a GSSAPI
-message that cannot be decoded. `onError` gets the first such failure, on whatever side, when the session has ended.
-If the context or `IdleTimeout` ends the session before, `onError` gets only their error.
-
-### Closing the client connection
-The connection belongs to `Handle`: when `Handle` or `HandleContext` returns, it is closed, whatever has ended
-the session. A client that is refused gets its reply before. Closing the connection once more after the return does
-no harm.
-
-### Binary Usage: SOCKS5 server proxyme
-Check [this](https://github.com/dblokhin/proxyme-server) out to use socks5 server. You can pull the ready-to-use image from [Docker Hub](https://hub.docker.com/r/dblokhin/proxyme).
+## Ready-to-use server
+[proxyme-server](https://github.com/dblokhin/proxyme-server) is a SOCKS5 server built on this package, also as an image on
+[Docker Hub](https://hub.docker.com/r/dblokhin/proxyme). It has its own releases, which may use another version of
+the package than the one described here.
 
 ## Contributing
 We welcome contributions to enhance the functionality and performance of this Socks5 proxy. If you find any bugs or have feature requests, feel free to open an issue or submit a pull request.

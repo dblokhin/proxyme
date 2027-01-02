@@ -250,19 +250,8 @@ type Options struct {
 //	         the SOCKS5 protocol on a specific connection through its Handle method.
 //	error - An error if the SOCKS5 handler cannot be created due to invalid configuration or setup issues.
 //
-// Example:
-//
-//	 ```
-//		opts := Options{
-//		    Connect: customConnectHandler,
-//		}
-//		socks5, _ := proxyme.New(opts)
-//		ls, _ := net.Listen("tcp", ":1080")
-//		clientConn, _ := ls.Accept()
-//		socks5.Handle(clientConn, nil)
-//	 ```
-//
-// The returned SOCKS5 protocol object can be used to handle incoming TCP connections by calling its Handle method.
+// Call Handle of the returned object in a goroutine of its own for each client. The example of the package is
+// a complete server.
 func New(opts Options) (*SOCKS5, error) {
 	// set up allowed authentication methods
 	auth, err := getAuthHandlers(opts)
@@ -328,7 +317,7 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //
 // This function manages all stages of the SOCKS5 protocol, including:
 //   - Initial handshake and authentication (if required).
-//   - Handling client commands, such as CONNECT, BIND, and UDP ASSOCIATE.
+//   - Handling the client commands CONNECT and BIND.
 //   - Establishing connections with the target server and facilitating data exchange
 //     between the client and the remote server.
 //
