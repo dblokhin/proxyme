@@ -1,10 +1,12 @@
 package proxyme
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"time"
 )
@@ -27,6 +29,7 @@ func interrupted(err error) bool {
 type limit struct {
 	phase    string
 	duration time.Duration
+	end      time.Time // when the limit expires if nothing extends it, never later than timer
 	timer    *time.Timer
 }
 
@@ -35,7 +38,13 @@ func newLimit(phase string, duration time.Duration) *limit {
 	if duration <= 0 {
 		return nil
 	}
-	return &limit{phase: phase, duration: duration, timer: time.NewTimer(duration)}
+	end := time.Now().Add(duration)
+	return &limit{phase: phase, duration: duration, end: end, timer: time.NewTimer(duration)}
+}
+
+// expired is the error that reports the end of the limit.
+func (l *limit) expired() error {
+	return fmt.Errorf("%s: %w", l.phase, errExpired)
 }
 
 // extend starts the limit anew.
@@ -45,7 +54,7 @@ func (l *limit) extend() {
 
 // await returns the result of op, or panics as op does, or returns an interrupted error as soon as the session is
 // stopped or the limit expires. In the last case op is left behind: its outcome is dropped, and a value that can be
-// closed is closed.
+// closed is closed. If the limit and the session have both ended, the session is stopped: nobody waits for a reply.
 func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
 	var (
 		none    T
@@ -53,10 +62,10 @@ func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
 		stopped <-chan struct{}
 		expired <-chan time.Time
 	)
+	if err := state.stopped(); err != nil {
+		return none, err
+	}
 	if state.ctx != nil {
-		if err := state.ctx.Err(); err != nil {
-			return none, fmt.Errorf("%w: %w", errStopped, err)
-		}
 		stopped = state.ctx.Done()
 	}
 	if limit != nil {
@@ -86,19 +95,56 @@ func await[T any](state *state, limit *limit, op func() (T, error)) (T, error) {
 		err := res.result()
 		return value, err
 	case <-stopped:
-		return none, fmt.Errorf("%w: %w", errStopped, state.ctx.Err())
+		return none, state.stopped()
 	case <-expired:
-		return none, fmt.Errorf("%s: %w", limit.phase, errExpired)
+		return none, cmp.Or(state.stopped(), limit.expired())
 	}
 }
 
-// awaitContext is await for an op that the end of its context interrupts. Unlike the context of the session,
-// this one has no deadline of its own: it ends only after await has returned, so op never reports the end itself.
+// awaitContext is await for an op that heeds its context. This context ends when await returns, and its deadline tells
+// op how much time there is: it is the earlier one of the limit and the deadline of the session.
+//
+// So op can notice the end of its time itself, even a moment before await does. Its error then gets the meaning that
+// await gives to this end, otherwise chance would decide. After the session any error means that it is stopped.
+// After the limit only a timeout means that the limit is expired, any other error is the real reason.
 func awaitContext[T any](state *state, limit *limit, op func(context.Context) (T, error)) (T, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	return await(state, limit, func() (T, error) { return op(ctx) })
+	if end, ok := state.deadline(); ok {
+		var release context.CancelFunc
+		ctx, release = context.WithDeadline(ctx, end)
+		defer release()
+	}
+	if limit != nil {
+		var release context.CancelFunc
+		ctx, release = context.WithDeadline(ctx, limit.end)
+		defer release()
+	}
+
+	return await(state, limit, func() (T, error) {
+		value, err := op(ctx)
+		if err != nil {
+			if stopped := state.stopped(); stopped != nil {
+				return value, stopped
+			}
+			if limit != nil && passed(limit.end) && isTimeout(err) {
+				return value, limit.expired()
+			}
+		}
+		return value, err
+	})
+}
+
+func passed(t time.Time) bool {
+	return !time.Now().Before(t)
+}
+
+// isTimeout tells whether err means that an operation has run out of time. Errors of package net that a deadline has
+// caused match sometimes only context.DeadlineExceeded and sometimes only os.ErrDeadlineExceeded, but always this.
+func isTimeout(err error) bool {
+	var failure net.Error
+	return errors.As(err, &failure) && failure.Timeout()
 }
 
 // activeReader extends the limit whenever bytes are read.

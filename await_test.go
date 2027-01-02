@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,5 +132,108 @@ func Test_limit_extend(t *testing.T) {
 		})
 		require.ErrorIs(t, err, errExpired)
 		require.Equal(t, times*pause+duration, time.Since(start))
+	})
+}
+
+// An operation that heeds its context can notice the end of its time before await does. The meaning of this end must not
+// depend on who is first. Each case runs often, because await chooses by chance between things that are ready.
+func Test_awaitContext_endOfTime(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sooner = time.Second
+		later  = time.Minute
+	)
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+
+	type args struct {
+		limit   time.Duration // 0: none
+		session time.Duration // deadline of the context of the session, 0: none
+		after   time.Duration // when the operation fails
+		failure error
+	}
+	tests := map[string]struct {
+		args args
+		want []error // the error matches all of them
+	}{
+		"timeout before the limit":                {args{later, 0, sooner, timeout}, []error{timeout}},
+		"timeout at the limit":                    {args{sooner, 0, sooner, timeout}, []error{errExpired}},
+		"dns timeout at the limit":                {args{sooner, 0, sooner, &net.DNSError{IsTimeout: true}}, []error{errExpired}},
+		"timeout at the limit before the session": {args{sooner, later, sooner, timeout}, []error{errExpired}},
+		"timeout at the end of the session": {
+			args{later, sooner, sooner, timeout}, []error{errStopped, context.DeadlineExceeded},
+		},
+		"other error at the end of the session": {
+			args{later, sooner, sooner, refused}, []error{errStopped, context.DeadlineExceeded},
+		},
+		"timeout at the end of the session without a limit": {
+			args{0, sooner, sooner, timeout}, []error{errStopped, context.DeadlineExceeded},
+		},
+		"timeout without any end": {args{0, 0, later, timeout}, []error{timeout}},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				for range 50 {
+					session := t.Context()
+					if tt.args.session > 0 {
+						var cancel context.CancelFunc
+						session, cancel = context.WithTimeout(session, tt.args.session)
+						defer cancel()
+					}
+
+					_, err := awaitContext(&state{ctx: session}, newLimit("test", tt.args.limit),
+						func(context.Context) (int, error) {
+							time.Sleep(tt.args.after) // the work of the operation, on the fake clock
+							return 0, tt.args.failure
+						})
+
+					for _, want := range tt.want {
+						require.ErrorIs(t, err, want)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The operation has noticed the end of the limit, but the timer that await looks at has not fired yet: a timeout means
+// the limit, any other error is the real reason.
+func Test_awaitContext_operationNoticesLimitFirst(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		for failure, want := range map[error]error{
+			os.ErrDeadlineExceeded: errExpired,
+			syscall.ECONNREFUSED:   syscall.ECONNREFUSED,
+		} {
+			lagging := &limit{phase: "test", end: time.Now(), timer: time.NewTimer(time.Hour)} // the fake clock
+
+			_, err := awaitContext(&state{}, lagging, func(context.Context) (int, error) { return 0, failure })
+
+			require.ErrorIs(t, err, want)
+		}
+	})
+}
+
+// The end of the session goes before the limit in every phase, so the session does not try to send a reply after it.
+func Test_await_limitAndSessionEndTogether(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		for range 50 { // await chooses by chance between things that are ready
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			_, err := await(&state{ctx: ctx}, newLimit("test", time.Second), func() (int, error) {
+				time.Sleep(time.Minute) // passes time on the fake clock
+				return 0, nil
+			})
+
+			require.ErrorIs(t, err, errStopped)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			time.Sleep(time.Minute) // the operation has ended too
+		}
 	})
 }

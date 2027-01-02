@@ -90,8 +90,9 @@ type SOCKS5 struct {
 	auth   map[authMethod]authHandler
 	listen func() (net.Listener, error) // listen for BIND command
 
-	// connect establishes the connection for CONNECT command. The end of ctx interrupts the default one,
-	// a custom one (Options.Connect) knows nothing about ctx.
+	// connect establishes the connection for CONNECT command. The end of ctx interrupts the default one, and
+	// the deadline of ctx tells it how to divide the time between the addresses of a name.
+	// A custom one (Options.Connect) knows nothing about ctx.
 	connect func(ctx context.Context, addressType int, addr []byte, port int) (net.Conn, error)
 
 	// resolve returns the addresses of a domain name for BIND command. Any error of it means that the name
@@ -118,6 +119,30 @@ type state struct {
 
 	// stream is what the client sends after its command, nil until the session starts to read it.
 	stream io.Reader
+}
+
+// deadline returns when the context of the session ends at the latest, ok is false if this is unknown.
+func (s *state) deadline() (end time.Time, ok bool) {
+	if s.ctx == nil {
+		return time.Time{}, false
+	}
+	return s.ctx.Deadline()
+}
+
+// stopped returns the error that reports the end of the context of the session, nil if it has not ended. Its deadline
+// counts from the moment itself, although the context may need a little longer to notice it.
+func (s *state) stopped() error {
+	if s.ctx == nil {
+		return nil
+	}
+	reason := s.ctx.Err()
+	if end, ok := s.ctx.Deadline(); reason == nil && ok && passed(end) {
+		reason = context.DeadlineExceeded
+	}
+	if reason == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errStopped, reason)
 }
 
 type transition func(*state) (transition, error)
@@ -533,7 +558,7 @@ func dialError(err error) error {
 		reason = ErrConnectionRefused
 	case errors.Is(err, syscall.ENETUNREACH):
 		reason = ErrNetworkUnreachable
-	case errors.Is(err, syscall.ETIMEDOUT): // the system has given up before ConnectTimeout
+	case isTimeout(err): // the system or the dialer has given up on an address before ConnectTimeout
 		reason = ErrTTLExpired
 	default:
 		return err

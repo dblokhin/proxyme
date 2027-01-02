@@ -147,6 +147,10 @@ Every phase of a session is limited. Zero means the default value, a negative va
 
 An expired limit is reported to `onError` by an error that matches `os.ErrDeadlineExceeded`.
 
+If a domain name has several addresses, `ConnectTimeout` is divided between them, so a silent address does not keep
+the proxy from the next one. An address gets at least 2 seconds, so a limit that is not longer leaves no time for
+a second one.
+
 A limit does not stop a function of your own, it only lets `Handle` return while the function goes on in its goroutine.
 So each function has to limit its own time. This is how long `Handle` waits for it:
 

@@ -181,7 +181,8 @@ type Options struct {
 	//  o  X'06' TTL expired
 	//
 	// The default connect reports its failures by the same errors: ErrHostUnreachable also if a domain name cannot be
-	// resolved, ErrTTLExpired if the system gives up because nobody answers.
+	// resolved, ErrTTLExpired if an address does not answer in its share of ConnectTimeout or the system gives up
+	// because nobody answers.
 	//
 	// To forbid addresses, check them in Control of net.Dialer: it gets the address after DNS, while a check of addr
 	// does not see where a domain name leads.
@@ -243,6 +244,11 @@ type Options struct {
 
 	// ConnectTimeout limits the default connect, name resolution included. When it expires,
 	// the client gets the reply X'06' (TTL expired). It does not apply if Connect is specified.
+	//
+	// If a domain name has several addresses, net.Dialer divides the time between them, so a silent address does not
+	// keep it from the next one. An address gets at least 2 seconds, so a silent one can take all of a ConnectTimeout
+	// that is not longer. The time to divide ends with the context of HandleContext if its deadline is earlier. If
+	// the limit is turned off and the context has no deadline, only the system limits how long an address is tried.
 	// OPTIONAL, default DefaultConnectTimeout.
 	ConnectTimeout time.Duration
 
