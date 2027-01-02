@@ -88,12 +88,7 @@ func (g *gssConn) send(data []byte) error {
 		token:       token,
 	}
 
-	var buf bytes.Buffer
-	if _, err := msg.WriteTo(&buf); err != nil {
-		return err
-	}
-
-	_, err = g.raw.Write(buf.Bytes())
+	_, err = msg.WriteTo(g.raw)
 
 	return err
 }

@@ -303,6 +303,9 @@ func getAuthHandlers(opts Options) (map[authMethod]authHandler, error) {
 //	onError - func(error): A callback function that is invoked if an error occurs during
 //	         the handling of the SOCKS5 protocol. The error is passed to this function for
 //	         logging or handling purposes. Use nil here if it doesn't need.
+//	         Until relaying begins, a client that leaves between two messages of the protocol is
+//	         reported by an error that matches io.EOF, a client that leaves inside a message by
+//	         one that matches io.ErrUnexpectedEOF.
 //
 // Handle is HandleContext with a context that never ends.
 func (s SOCKS5) Handle(conn io.ReadWriteCloser, onError func(error)) {
