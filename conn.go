@@ -61,7 +61,7 @@ func (g gssConn) Read(p []byte) (int, error) {
 
 func (g gssConn) Write(p []byte) (int, error) {
 	// payload -> encapsulated conn -> gssapi encode -> raw conn
-	const maxChunkSize = 1<<16 - 5
+	const maxChunkSize = 32 << 10
 
 	var (
 		n     int
@@ -88,12 +88,10 @@ func (g gssConn) Write(p []byte) (int, error) {
 			return n, err
 		}
 
-		nn, err := g.raw.Write(buf.Bytes())
-		n += nn
-
-		if err != nil {
+		if _, err = g.raw.Write(buf.Bytes()); err != nil {
 			return n, err
 		}
+		n += len(chunk)
 	}
 
 	return n, nil
