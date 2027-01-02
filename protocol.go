@@ -479,30 +479,21 @@ func buildDialAddress(addressType int, addr []byte, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// link relays data between the client and the remote server until one of them closes its connection.
-// The caller closes the remote connection.
+// link relays data between the client and the remote server. Each direction runs until its own end, the session
+// until both have ended or relaying fails in one of them. The caller closes the remote connection.
 func link(state *state, remote io.ReadWriter) error {
-	var client io.ReadWriter = state.conn
-
-	// Counting bytes costs the zero-copy path of io.Copy between TCP connections. Its progress could be seen only
-	// by interrupting it with read deadlines, which would replace the ones that the package user has set.
 	idle := newLimit("idle", state.opts.idleTimeout)
-	if idle != nil {
-		client, remote = activity{client, idle}, activity{remote, idle}
-	}
 
-	_, err := await(state, idle, func() (int64, error) {
-		ended := make(chan struct{}, 2)
-		relay := func(dst io.Writer, src io.Reader) {
-			_, _ = io.Copy(dst, src)
-			ended <- struct{}{}
+	_, err := await(state, idle, func() (struct{}, error) {
+		ended := make(chan error, 2)
+		go func() { ended <- relay(remote, state.conn, idle) }()
+		go func() { ended <- relay(state.conn, remote, idle) }()
+
+		if err := <-ended; err == nil {
+			<-ended
 		}
 
-		go relay(remote, client)
-		go relay(client, remote)
-		<-ended
-
-		return 0, nil
+		return struct{}{}, nil
 	})
 	if err != nil {
 		return fmt.Errorf("relay: %w", err)
@@ -511,4 +502,22 @@ func link(state *state, remote io.ReadWriter) error {
 	_ = state.conn.Close()
 
 	return nil
+}
+
+// relay passes one direction on from src to dst: the data and then its end. An error means that dst has not got
+// all of this, so only closing it can tell it that nothing more comes.
+func relay(dst io.Writer, src io.Reader, idle *limit) error {
+	to, from := dst, src
+
+	// Counting bytes costs the zero-copy path of io.Copy between TCP connections. Its progress could be seen only
+	// by interrupting it with read deadlines, which would replace the ones that the package user has set.
+	if idle != nil {
+		to, from = activeWriter{dst, idle}, activeReader{src, idle}
+	}
+
+	if _, err := io.Copy(to, from); err != nil {
+		return err
+	}
+
+	return closeWrite(dst)
 }

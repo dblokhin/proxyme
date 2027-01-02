@@ -2,8 +2,17 @@ package proxyme
 
 import (
 	"bytes"
+	"errors"
 	"io"
 )
+
+// closeWrite ends the sending direction of conn and leaves the other one open.
+func closeWrite(conn io.Writer) error {
+	if c, ok := conn.(interface{ CloseWrite() error }); ok {
+		return c.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
 
 // gssConn is encapsulated GSSAPI connection.
 type gssConn struct {
@@ -92,4 +101,9 @@ func (g gssConn) Write(p []byte) (int, error) {
 
 func (g gssConn) Close() error {
 	return g.raw.Close()
+}
+
+// CloseWrite ends the sending direction of the connection beneath: GSSAPI has no message for the end of the stream.
+func (g gssConn) CloseWrite() error {
+	return closeWrite(g.raw)
 }

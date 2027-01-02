@@ -110,22 +110,28 @@ func awaitContext[T any](state *state, limit *limit, op func(context.Context) (T
 	return await(state, limit, func() (T, error) { return op(ctx) })
 }
 
-// activity extends the limit whenever bytes pass.
-type activity struct {
-	io.ReadWriter
+// activeReader extends the limit whenever bytes are read.
+type activeReader struct {
+	io.Reader
 	limit *limit
 }
 
-func (a activity) Read(p []byte) (int, error) {
-	n, err := a.ReadWriter.Read(p)
+func (a activeReader) Read(p []byte) (int, error) {
+	n, err := a.Reader.Read(p)
 	if n > 0 {
 		a.limit.extend()
 	}
 	return n, err
 }
 
-func (a activity) Write(p []byte) (int, error) {
-	n, err := a.ReadWriter.Write(p)
+// activeWriter extends the limit whenever bytes are written.
+type activeWriter struct {
+	io.Writer
+	limit *limit
+}
+
+func (a activeWriter) Write(p []byte) (int, error) {
+	n, err := a.Writer.Write(p)
 	if n > 0 {
 		a.limit.extend()
 	}
