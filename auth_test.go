@@ -130,3 +130,94 @@ func Test_gssapiAuth_method(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, authMethod(1), gssapiAuth{}.method()) // rfc1928 gssapi method
 }
+
+// A round ends with the reply, with a refusal, or without a word if the connection has failed.
+func Test_gssRound(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		output []byte // of answer
+		err    error  // of answer
+	}
+	type mockSet struct {
+		conn *MockConn
+	}
+	request := []byte{1, gssProtection, 0, 2, 'i', 'n'}
+	refusal := []byte{1, 0xff}
+	errAnswer := errors.New("answer failed")
+
+	// takes makes the client send a message and get exactly one, whose Write returns err.
+	takes := func(message, want []byte, err error) func(t *testing.T) mockSet {
+		return func(t *testing.T) mockSet {
+			ms := mockSet{NewMockConn(gomock.NewController(t))}
+			expectData(ms.conn, message)
+			ms.conn.EXPECT().Write(want).Return(len(want), err)
+			return ms
+		}
+	}
+	// ends expects the error, and answer to be called so many times.
+	ends := func(want error, answered int) func(t *testing.T, answered int, gotErr error) {
+		return func(t *testing.T, gotAnswered int, gotErr error) {
+			require.ErrorIs(t, gotErr, want)
+			require.Equal(t, answered, gotAnswered)
+		}
+	}
+
+	tests := map[string]struct {
+		args       args
+		setupMocks func(t *testing.T) mockSet
+		check      func(t *testing.T, answered int, gotErr error)
+	}{
+		"reply": {
+			args:       args{output: []byte("out")},
+			setupMocks: takes(request, []byte{1, gssProtection, 0, 3, 'o', 'u', 't'}, nil),
+			check:      ends(nil, 1),
+		},
+		"wrong type is refused": {
+			setupMocks: takes([]byte{1, gssAuthentication, 0, 0}, refusal, nil),
+			check:      ends(errInvalidMessageType, 0),
+		},
+		"error is refused, its output is dropped": {
+			args:       args{output: []byte("out"), err: errAnswer},
+			setupMocks: takes(request, refusal, nil),
+			check:      ends(errAnswer, 1),
+		},
+		"too long output is refused": {
+			args:       args{output: make([]byte, maxTokenSize+1)},
+			setupMocks: takes(request, refusal, nil),
+			check:      ends(errInvalidTokenSize, 1),
+		},
+		"failed refusal keeps the reason": {
+			args:       args{err: errAnswer},
+			setupMocks: takes(request, refusal, errUnitWrite),
+			check:      ends(errAnswer, 1),
+		},
+		"failed read: nothing is written": {
+			setupMocks: func(t *testing.T) mockSet {
+				ms := mockSet{NewMockConn(gomock.NewController(t))}
+				expectReads(ms.conn, step{"", errUnitRead})
+				return ms
+			},
+			check: ends(errUnitRead, 0),
+		},
+		"failed write: no refusal": {
+			setupMocks: takes(request, []byte{1, gssProtection, 0, 0}, errUnitWrite),
+			check:      ends(errUnitWrite, 1),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := tt.setupMocks(t)
+			answered := 0
+
+			gotErr := gssRound(ms.conn, gssProtection, func(token []byte) ([]byte, error) {
+				answered++
+				require.Equal(t, "in", string(token))
+				return tt.args.output, tt.args.err
+			})
+			tt.check(t, answered, gotErr)
+		})
+	}
+}

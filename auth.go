@@ -75,6 +75,9 @@ const (
 	gssAuthentication uint8 = 1
 	gssProtection     uint8 = 2
 	gssEncapsulation  uint8 = 3
+
+	// gssRefused stands in place of the message type and ends the message
+	gssRefused uint8 = 0xff
 )
 
 type gssapiAuth struct {
@@ -90,16 +93,30 @@ func (a gssapiAuth) method() authMethod {
 func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	gssapi, err := a.gssapi()
 	if err != nil {
-		return conn, err
+		return conn, refuseGSS(conn, err)
 	}
 
-	// authenticate state
-	if err := a.authenticate(gssapi, conn); err != nil {
-		return conn, err
+	// authenticate stage: one round for each token of the client until the context is complete.
+	// The limit for the whole handshake also ends rounds that never complete.
+	for complete := false; !complete; {
+		err := gssRound(conn, gssAuthentication, func(token []byte) (output []byte, err error) {
+			// The output may be empty. It is only what the client gets and says nothing about the state of
+			// the context: an unfinished one may have no output, too.
+			if complete, output, err = gssapi.AcceptContext(token); err != nil {
+				return nil, fmt.Errorf("accept client context: %w", err)
+			}
+			return output, nil
+		})
+		if err != nil {
+			return conn, err
+		}
 	}
 
 	// agreement message protection stage
-	if err := a.applyProtection(gssapi, conn); err != nil {
+	err = gssRound(conn, gssProtection, func(token []byte) ([]byte, error) {
+		return agreeProtection(gssapi, token)
+	})
+	if err != nil {
 		return conn, err
 	}
 
@@ -110,82 +127,67 @@ func (a gssapiAuth) auth(conn io.ReadWriteCloser) (io.ReadWriteCloser, error) {
 	}, nil
 }
 
-func (a gssapiAuth) authenticate(gssapi GSSAPI, conn io.ReadWriteCloser) error {
-	var msg gssapiMessage
+// gssRound receives one message of the negotiation and sends the token that answer returns for it. If the client cannot
+// get such an answer, whatever the reason is, it is refused. Only a failure of the connection leaves it
+// without a message: there is nobody to refuse then.
+func gssRound(conn io.ReadWriter, messageType uint8, answer func(token []byte) ([]byte, error)) error {
+	var request gssapiMessage
+	if _, err := request.ReadFrom(conn); err != nil {
+		return fmt.Errorf("sock read: %w", err)
+	}
 
-	// authenticate stage: one round for each token of the client until the context is complete.
-	// The limit for the whole handshake also ends rounds that never complete.
-	for complete := false; !complete; {
-		// 1. receive client token
-		if _, err := msg.ReadFrom(conn); err != nil {
-			return fmt.Errorf("sock read: %w", err)
-		}
+	reply, err := gssReply(request, messageType, answer)
+	if err != nil {
+		return refuseGSS(conn, err)
+	}
 
-		if err := msg.validate(gssAuthentication); err != nil {
-			return err
-		}
-
-		// 2. gss accept context
-		var err error
-		if complete, msg.token, err = gssapi.AcceptContext(msg.token); err != nil {
-			// refuse the client's connection for any reason (GSS-API
-			// authentication failure or otherwise)
-			refuseMsg := []uint8{1, 0xff}
-			_, _ = conn.Write(refuseMsg) // nolint
-
-			return fmt.Errorf("accept client context: %w", err)
-		}
-
-		// 3. reply, with a token of zero length if there is none. It is only what the client gets
-		// and says nothing about the state of the context: an unfinished one may have no token, too.
-		if _, err := msg.WriteTo(conn); err != nil {
-			return fmt.Errorf("sock write: %w", err)
-		}
+	if _, err := writeMessage(conn, reply); err != nil {
+		return fmt.Errorf("sock write: %w", err)
 	}
 
 	return nil
 }
 
-func (a gssapiAuth) applyProtection(gssapi GSSAPI, conn io.ReadWriteCloser) error {
-	var msg gssapiMessage
-
-	// 1. receive client request
-	if _, err := msg.ReadFrom(conn); err != nil {
-		return fmt.Errorf("sock read: %w", err)
+// gssReply returns the encoded reply to a request that has to be of the given type.
+func gssReply(request gssapiMessage, messageType uint8, answer func(token []byte) ([]byte, error)) ([]byte, error) {
+	if err := request.validate(messageType); err != nil {
+		return nil, err
 	}
 
-	if err := msg.validate(gssProtection); err != nil {
-		return err
-	}
-
-	// 2. get payload
-	data, err := gssapi.Decode(msg.token)
+	token, err := answer(request.token)
 	if err != nil {
-		return err
+		return nil, err
+	}
+
+	reply := gssapiMessage{version: subnVersion, messageType: messageType, token: token}
+
+	return reply.encode()
+}
+
+// refuseGSS tells the client that it is refused and returns the reason. The reason is what the owner of the server
+// needs, so a failure to tell the client does not replace it.
+func refuseGSS(conn io.Writer, reason error) error {
+	_, _ = writeMessage(conn, []byte{subnVersion, gssRefused})
+
+	return reason
+}
+
+// agreeProtection returns the answer to the token with the protection level that the client demands.
+func agreeProtection(gssapi GSSAPI, token []byte) ([]byte, error) {
+	data, err := gssapi.Decode(token)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(data) != 1 {
-		return fmt.Errorf("client send invalid protection level")
+		return nil, fmt.Errorf("%w: %d bytes", errInvalidProtectionLevel, len(data))
 	}
 
-	// 3. adjust protection lvl and takes security
-	// context protection level which it agrees to
+	// takes the security context protection level which the server agrees to
 	lvl, err := gssapi.AcceptProtectionLevel(data[0])
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// 4. encode result
-	token, err := gssapi.Encode([]byte{lvl})
-	if err != nil {
-		return err
-	}
-
-	// 5. reply
-	msg.token = token
-	if _, err := msg.WriteTo(conn); err != nil {
-		return fmt.Errorf("sock write: %w", err)
-	}
-
-	return nil
+	return gssapi.Encode([]byte{lvl})
 }

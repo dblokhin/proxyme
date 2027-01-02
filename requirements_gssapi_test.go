@@ -9,7 +9,9 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -653,22 +655,26 @@ func TestGSSWrite_clientGetsEverything(t *testing.T) {
 	}
 }
 
-// Requirements for the agreement on the protection level and for the failures of GSSAPI after the client has chosen it.
+// Requirements for the agreement on the protection level, for the refusal of a client during the GSSAPI negotiation and
+// for the failures after it.
 //
-// Source of all of them: chosen by the agents in issue #37, on the basis of RFC 1961.
+// The negotiation begins with the reply X'05' X'01' and ends when the client has got the agreed protection level. Until
+// then it can end in three ways: it succeeds, the connection or the time is gone and nothing more is sent, or the proxy
+// refuses the client. What a refusal is does not depend on its reason:
+//   - the client gets the message X'01' X'FF', unencapsulated and in one call of Write, and nothing after it,
+//   - Handle returns and has called onError exactly once, with the reason,
+//   - there is no access, and no further method of the implementation is called.
 //
-// "No access" means that neither Options.Connect nor Options.Listen is called. Nothing is promised about a refusal
-// that the client may get, only that it gets no message which looks like a success.
+// Reason: RFC 1961, 3.8, demands this message if the server refuses "for any reason (GSS-API authentication failure or
+// otherwise)". Without it the client cannot tell a refusal from a broken connection.
+//
+// Source of the refusal: chosen by the agents in issue #29, on the basis of RFC 1961. Source of all the others: chosen by
+// the agents in issue #37, on the basis of RFC 1961.
+//
+// "No access" means that neither Options.Connect nor Options.Listen is called.
 
-// expectNoAnswer checks that what the client has got begins with no message of the authentication or the protection
-// level. Both begin with the version and their type. X'01' X'FF', the refusal of RFC 1961, is none.
-func expectNoAnswer(t *testing.T, got []byte) {
-	t.Helper()
-	got = bytes.TrimPrefix(got, []byte{1, 0xff})
-	for _, messageType := range []uint8{gssAuthentication, gssProtection} {
-		require.False(t, bytes.HasPrefix(got, []byte{subnVersion, messageType}), "the client got the answer %x", got)
-	}
-}
+// gssRefusal is the message of RFC 1961, 3.8, that refuses a client.
+var gssRefusal = []byte{1, 0xff}
 
 // When the authentication is complete, the client offers a protection level, and the implementation may agree to
 // another one: AcceptProtectionLevel gets the offered level, and the client gets one protection message whose token is
@@ -738,19 +744,25 @@ func TestGSSProtection_clientGetsAgreedLevel(t *testing.T) {
 	}
 }
 
-// A client that sends another message than the expected one is not let in: Handle returns, onError gets one error, and
-// there is no access. The implementation is not asked by AcceptContext or AcceptProtectionLevel about this message, and
-// the client gets neither an authentication nor a protection message in answer to it. Another message is
-//   - during the authentication, in the first round or a later one, one whose type is not 1 or whose version is not 1,
-//   - after it one whose type is not 2 or whose version is not 1, or whose token does not decode to exactly one byte.
+// A client that sends another message than the expected one is refused: it gets X'01' X'FF' and nothing else, there is no
+// access, and the implementation is not called about this message, except by Decode where the message has to be decoded.
+// Another message is
+//   - during the authentication, in the first round or a later one, one whose version is not 1 or whose type is not 1,
+//     such as the protection level too early,
+//   - after it one whose version is not 1 or whose type is not 2, or whose token does not decode to exactly one byte.
 //
-// Reason: the state of the negotiation is not the one that the client assumes, so nothing may be built on it.
-func TestGSSNegotiation_unexpectedMessageEndsSession(t *testing.T) {
+// onError gets one error. It matches errInvalidSubnVersion for a wrong version, errInvalidMessageType for a wrong type and
+// errInvalidProtectionLevel for a token that does not decode to one byte.
+// Reason: the state of the negotiation is not the one that the client assumes, so nothing may be built on it. A wrong
+// version is no exception: the client has agreed to GSSAPI, and RFC 1961, 3.8, makes none.
+func TestGSSNegotiation_unexpectedMessageRefusesClient(t *testing.T) {
 	t.Parallel()
 
 	type args struct {
 		before  []contextAnswer // the rounds that have gone well
 		message []byte
+		decoded bool // the message is right up to its token
+		want    error
 	}
 	type mockSet struct {
 		gssapi     *MockGSSAPI
@@ -763,12 +775,13 @@ func TestGSSNegotiation_unexpectedMessageEndsSession(t *testing.T) {
 	add := func(stage string, before []contextAnswer, token []byte, right uint8, types ...uint8) {
 		for _, messageType := range types {
 			tests[fmt.Sprintf("%s, type %d", stage, messageType)] = struct{ args args }{
-				args{before, gssMessage(messageType, token)}}
+				args{before, gssMessage(messageType, token), false, errInvalidMessageType}}
 		}
 		for _, version := range []uint8{0, 2, 5, 255} {
 			message := gssMessage(right, token)
 			message[0] = version
-			tests[fmt.Sprintf("%s, version %d", stage, version)] = struct{ args args }{args{before, message}}
+			tests[fmt.Sprintf("%s, version %d", stage, version)] = struct{ args args }{
+				args{before, message, false, errInvalidSubnVersion}}
 		}
 	}
 	complete, level := []contextAnswer{{complete: true}}, mask([]byte{1})
@@ -776,15 +789,16 @@ func TestGSSNegotiation_unexpectedMessageEndsSession(t *testing.T) {
 	add("second round", []contextAnswer{unfinishedToken}, clientToken(1), gssAuthentication, 0, 2, 3, 255)
 	add("protection level", complete, level, gssProtection, 0, 1, 3, 255)
 	for _, size := range []int{0, 2, 3, 256} {
+		message := gssMessage(gssProtection, mask(bytes.Repeat([]byte{1}, size)))
 		tests[fmt.Sprintf("protection level, %d bytes", size)] = struct{ args args }{
-			args{complete, gssMessage(gssProtection, mask(bytes.Repeat([]byte{1}, size)))}}
+			args{complete, message, true, errInvalidProtectionLevel}}
 	}
 	setupMocks := func(t *testing.T, args args) mockSet {
 		ms := mockSet{NewMockGSSAPI(gomock.NewController(t)), uncalled(t)}
 		gomock.InOrder(expectRounds(t, ms.gssapi, args.before)...)
-		// Only AcceptContext and AcceptProtectionLevel matter.
-		ms.gssapi.EXPECT().Decode(gomock.Any()).MaxTimes(1).DoAndReturn(maskGSSAPI{}.Decode)
-		ms.gssapi.EXPECT().Encode(gomock.Any()).MaxTimes(1).DoAndReturn(maskGSSAPI{}.Encode)
+		if args.decoded {
+			ms.gssapi.EXPECT().Decode(gomock.Any()).DoAndReturn(maskGSSAPI{}.Decode)
+		}
 		expectNoFurtherCall(t, ms.gssapi)
 		return ms
 	}
@@ -799,20 +813,17 @@ func TestGSSNegotiation_unexpectedMessageEndsSession(t *testing.T) {
 				s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
 				s.run(clientRounds(tt.args.before))
 				// The client insists, in case the message is only ignored.
-				expectNoAnswer(t, s.sendRest(tt.args.message, protectionAndCommand()))
-
-				errs := s.expectReturn()
-				require.Len(t, errs, 1, "calls of onError")
-				require.Error(t, errs[0])
+				require.Equal(t, gssRefusal, s.sendRest(tt.args.message, protectionAndCommand()))
+				s.expectOneError(tt.args.want)
 			})
 		})
 	}
 }
 
-// If Decode, AcceptProtectionLevel or Encode returns an error while the protection level is agreed on, the client is not
-// let in, also if the method returns a usable result with the error: Handle returns, onError gets one error that matches
-// the returned one, there is no access, no later method of the implementation is called, and the client gets no
-// protection message.
+// If Decode, AcceptProtectionLevel or Encode returns an error while the protection level is agreed on, the client is
+// refused, also if the method returns a usable result with the error: it gets X'01' X'FF' and nothing else, onError gets
+// one error that matches the returned one, there is no access, and no later method of the implementation is called.
+// Example: the client asks for level 1, the implementation demands 2, and AcceptProtectionLevel(1) returns an error.
 // Reason: an implementation that reports an error has not agreed to anything. The same holds for an error of
 // AcceptContext, see TestGSSAuth_errorRefusesClient.
 func TestGSSProtection_errorRefusesClient(t *testing.T) {
@@ -881,7 +892,7 @@ func TestGSSProtection_errorRefusesClient(t *testing.T) {
 
 					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
 					s.run(gssLogin.exchanges[:2])
-					expectNoAnswer(t, s.sendRest(protectionAndCommand()))
+					require.Equal(t, gssRefusal, s.sendRest(protectionAndCommand()))
 					s.expectOneError(errRefused)
 				})
 			})
@@ -940,9 +951,10 @@ func (g gssStage) afterwards() []byte {
 
 // If a reply of the negotiation cannot be sent because Write of the client connection fails, the client is not let in:
 // Handle returns, onError gets one error that matches the one of Write, there is no access, and the implementation is not
-// called again. This holds for the reply to an authentication token, whether the authentication is complete or not,
-// and to the protection level.
-// Reason: the client has not got what it needs for its next step.
+// called again. Nothing more is written, also no refusal X'01' X'FF'. This holds for the reply to an authentication token,
+// whether the authentication is complete or not, and to the protection level, and also if Write has taken a part of it.
+// Reason: the client has not got what it needs for its next step. The connection is broken, and after a part of the reply
+// the client would take the refusal for the rest of it.
 //
 // The client is a mock that never waits.
 func TestGSSNegotiation_failedWriteEndsSession(t *testing.T) {
@@ -954,7 +966,7 @@ func TestGSSNegotiation_failedWriteEndsSession(t *testing.T) {
 		operations *MockOperations
 	}
 	errWrite := errors.New("write failed in the test")
-	setupMocks := func(t *testing.T, stage gssStage) mockSet {
+	setupMocks := func(t *testing.T, stage gssStage, written int) mockSet {
 		ctrl := gomock.NewController(t)
 		ms := mockSet{NewMockConn(ctrl), NewMockGSSAPI(ctrl), uncalled(t)}
 		gomock.InOrder(stage.expectCalls(t, ms.gssapi, []byte("token"))...)
@@ -965,33 +977,38 @@ func TestGSSNegotiation_failedWriteEndsSession(t *testing.T) {
 		taken := func(p []byte) (int, error) { return len(p), nil }
 		gomock.InOrder(
 			ms.conn.EXPECT().Write(gomock.Any()).Times(len(rounds)).DoAndReturn(taken),
-			ms.conn.EXPECT().Write(gomock.Any()).Return(0, errWrite),
-			ms.conn.EXPECT().Write(gomock.Any()).MaxTimes(1).DoAndReturn(taken), // such as a refusal
+			ms.conn.EXPECT().Write(gomock.Any()).Return(written, errWrite),
+			ms.conn.EXPECT().Write(gomock.Any()).MaxTimes(1).DoAndReturn(func(p []byte) (int, error) {
+				t.Errorf("a further Write of %x after the failed one", p)
+				return 0, errWrite
+			}),
 		)
 		ms.conn.EXPECT().Close().MaxTimes(1)
 		return ms
 	}
 
 	for name, stage := range gssStages {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ms := setupMocks(t, stage)
-			svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
+		for writtenName, written := range map[string]int{"nothing written": 0, "a part written": 3} {
+			t.Run(name+", "+writtenName, func(t *testing.T) {
+				t.Parallel()
+				ms := setupMocks(t, stage, written)
+				svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
 
-			var errs []error
-			svc.Handle(ms.conn, func(err error) { errs = append(errs, err) })
-			require.Len(t, errs, 1, "calls of onError")
-			require.ErrorIs(t, errs[0], errWrite)
-		})
+				var errs []error
+				svc.Handle(ms.conn, func(err error) { errs = append(errs, err) })
+				require.Len(t, errs, 1, "calls of onError")
+				require.ErrorIs(t, errs[0], errWrite)
+			})
+		}
 	}
 }
 
-// A token of the implementation that has more than 65535 bytes cannot be sent in the negotiation, and the client is not
-// let in: Handle returns, onError gets one error that matches errInvalidTokenSize, there is no access,
-// the implementation is not called again, and the client gets nothing of the message. This holds for the reply to
-// an authentication token, whether the authentication is complete or not, and to the protection level. A token of up to
-// 65535 bytes is sent.
-// Reason: the length field cannot express more, so the client would take the rest for other messages.
+// A token of the implementation that has more than 65535 bytes cannot be sent in the negotiation, and the client is
+// refused: it gets X'01' X'FF' and nothing of the token, onError gets one error that matches errInvalidTokenSize, there is
+// no access, and the implementation is not called again. This holds for the reply to an authentication token, whether
+// the authentication is complete or not, and to the protection level. A token of up to 65535 bytes is sent.
+// Reason: the length field cannot express more, so the client would take the rest for other messages. Without the token
+// it cannot go on.
 func TestGSSNegotiation_largestToken(t *testing.T) {
 	t.Parallel()
 
@@ -1009,9 +1026,7 @@ func TestGSSNegotiation_largestToken(t *testing.T) {
 		s.expectReturn()
 	}
 	refused := func(t *testing.T, s *session, stage gssStage, _ args) {
-		got := s.sendRest(stage.request(), stage.afterwards())
-		require.LessOrEqual(t, len(got), 2, "the client got a part of the message") // a refusal has 2 bytes
-		expectNoAnswer(t, got)
+		require.Equal(t, gssRefusal, s.sendRest(stage.request(), stage.afterwards()))
 		s.expectOneError(errInvalidTokenSize)
 	}
 	tests := map[string]struct {
@@ -1038,6 +1053,302 @@ func TestGSSNegotiation_largestToken(t *testing.T) {
 					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
 					s.run(clientRounds(stage.before))
 					tt.check(t, s, stage, tt.args)
+				})
+			})
+		}
+	}
+}
+
+// The refusal is one call of Write with exactly X'01' X'FF', whatever the reason is, and no other Write follows. If this
+// Write fails, it is not repeated, and onError still gets one error, the reason of the refusal and not the error of Write.
+// Reason: some clients expect the whole message in one read. The owner of the server needs to know why the client was
+// refused, the lost message matters only to the client.
+//
+// The client is a mock that never waits.
+func TestGSSNegotiation_refusalIsWrittenOnce(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		before  []contextAnswer // the rounds that have gone well
+		message []byte          // of the client after them, nil if it is refused without any
+		want    error
+	}
+	type mockSet struct {
+		conn       *MockConn
+		auth       *MockAuthFunctions
+		operations *MockOperations
+	}
+	errRefused, errWrite := errors.New("refused by the implementation"), errors.New("write failed in the test")
+	complete, level, tooLong := []contextAnswer{{complete: true}}, gssLogin.exchanges[2].request, pattern(1<<16)
+	decodes := func(gssapi *MockGSSAPI) { gssapi.EXPECT().Decode(gomock.Any()).DoAndReturn(maskGSSAPI{}.Decode) }
+	accepts := func(gssapi *MockGSSAPI) {
+		decodes(gssapi)
+		gssapi.EXPECT().AcceptProtectionLevel(gomock.Any()).DoAndReturn(maskGSSAPI{}.AcceptProtectionLevel)
+	}
+
+	tests := map[string]struct {
+		args args
+		// work makes the implementation do what the message leads to. It is nil if there is no implementation.
+		work func(gssapi *MockGSSAPI)
+	}{
+		"no implementation": {args{nil, nil, errRefused}, nil},
+		"authentication, wrong type": {
+			args{nil, gssMessage(gssProtection, clientToken(0)), errInvalidMessageType}, func(*MockGSSAPI) {}},
+		"authentication, wrong version": {
+			args{nil, append([]byte{5}, gssMessage(gssAuthentication, clientToken(0))[1:]...), errInvalidSubnVersion},
+			func(*MockGSSAPI) {}},
+		"authentication, error of AcceptContext": {
+			args{nil, gssMessage(gssAuthentication, clientToken(0)), errRefused}, func(gssapi *MockGSSAPI) {
+				gssapi.EXPECT().AcceptContext(gomock.Any()).Return(false, nil, errRefused)
+			}},
+		"authentication, token too long": {
+			args{nil, gssMessage(gssAuthentication, clientToken(0)), errInvalidTokenSize}, func(gssapi *MockGSSAPI) {
+				gssapi.EXPECT().AcceptContext(gomock.Any()).Return(true, tooLong, nil)
+			}},
+		"protection level, wrong type": {
+			args{complete, gssMessage(gssAuthentication, clientToken(1)), errInvalidMessageType}, func(*MockGSSAPI) {}},
+		"protection level, wrong version": {
+			args{complete, append([]byte{5}, level[1:]...), errInvalidSubnVersion}, func(*MockGSSAPI) {}},
+		"protection level, two bytes": {
+			args{complete, gssMessage(gssProtection, mask([]byte{1, 1})), errInvalidProtectionLevel}, decodes},
+		"protection level, error of Decode": {args{complete, level, errRefused}, func(gssapi *MockGSSAPI) {
+			gssapi.EXPECT().Decode(gomock.Any()).Return(nil, errRefused)
+		}},
+		"protection level, error of AcceptProtectionLevel": {args{complete, level, errRefused}, func(gssapi *MockGSSAPI) {
+			decodes(gssapi)
+			gssapi.EXPECT().AcceptProtectionLevel(gomock.Any()).Return(byte(0), errRefused)
+		}},
+		"protection level, error of Encode": {args{complete, level, errRefused}, func(gssapi *MockGSSAPI) {
+			accepts(gssapi)
+			gssapi.EXPECT().Encode(gomock.Any()).Return(nil, errRefused)
+		}},
+		"protection level, token too long": {args{complete, level, errInvalidTokenSize}, func(gssapi *MockGSSAPI) {
+			accepts(gssapi)
+			gssapi.EXPECT().Encode(gomock.Any()).Return(tooLong, nil)
+		}},
+	}
+	// failure is the error of the Write with the refusal, or nil.
+	setupMocks := func(t *testing.T, args args, work func(*MockGSSAPI), failure error) mockSet {
+		ctrl := gomock.NewController(t)
+		ms, gssapi := mockSet{NewMockConn(ctrl), NewMockAuthFunctions(ctrl), uncalled(t)}, NewMockGSSAPI(ctrl)
+		if work == nil {
+			ms.auth.EXPECT().GSSAPI().Return(nil, errRefused)
+		} else {
+			ms.auth.EXPECT().GSSAPI().Return(gssapi, nil)
+			expectRounds(t, gssapi, args.before)
+			work(gssapi)
+		}
+		expectNoFurtherCall(t, gssapi)
+
+		rounds := clientRounds(args.before)
+		// The client sends more, in case the session goes on.
+		expectData(ms.conn, slices.Concat(requests(rounds), args.message, protectionAndCommand()))
+		client := NewMockConn(ctrl) // what takes the messages
+		client.EXPECT().Write(gomock.Not(gssRefusal)).MinTimes(1).
+			DoAndReturn(func(p []byte) (int, error) { return len(p), nil })
+		client.EXPECT().Write(gssRefusal).DoAndReturn(func(p []byte) (int, error) {
+			if failure != nil {
+				return 0, failure
+			}
+			return len(p), nil
+		})
+		expectWrites(t, ms.conn, client, append(replies(rounds), gssRefusal)...)
+		ms.conn.EXPECT().Close().MaxTimes(1)
+		return ms
+	}
+
+	for name, tt := range tests {
+		for failureName, failure := range map[string]error{"taken": nil, "Write fails": errWrite} {
+			t.Run(name+", "+failureName, func(t *testing.T) {
+				t.Parallel()
+				ms := setupMocks(t, tt.args, tt.work, failure)
+				svc := &SOCKS5{
+					auth:    map[authMethod]authHandler{typeGSSAPI: &gssapiAuth{gssapi: ms.auth.GSSAPI}},
+					connect: ms.operations.Connect,
+					listen:  ms.operations.Listen,
+				}
+
+				var errs []error
+				svc.Handle(ms.conn, func(err error) { errs = append(errs, err) })
+				require.Len(t, errs, 1, "calls of onError")
+				require.ErrorIs(t, errs[0], tt.args.want)
+				require.NotErrorIs(t, errs[0], errWrite)
+			})
+		}
+	}
+}
+
+// If the client leaves during the negotiation, between two messages or inside one, or reading from it fails in another
+// way, nothing more is written, also no refusal X'01' X'FF'. There is no access, and onError gets one error, the one of
+// reading: io.EOF between two messages, io.ErrUnexpectedEOF inside one, otherwise the failure itself.
+// Reason: the proxy has not refused anybody.
+//
+// The client is a mock that never waits.
+func TestGSSNegotiation_noRefusalIfClientLeaves(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		before []contextAnswer // the rounds that have gone well
+		sent   []byte          // the part of the next message that still comes
+		end    error           // what Read returns then
+		want   error
+	}
+	type mockSet struct {
+		conn       *MockConn
+		gssapi     *MockGSSAPI
+		operations *MockOperations
+	}
+	errRead := errors.New("read failed in the test")
+	tests := map[string]struct {
+		args args
+	}{}
+	for stage, next := range map[string]args{
+		"first round":      {sent: gssMessage(gssAuthentication, clientToken(0))},
+		"second round":     {before: []contextAnswer{unfinishedToken}, sent: gssMessage(gssAuthentication, clientToken(1))},
+		"protection level": {before: []contextAnswer{{complete: true}}, sent: gssLogin.exchanges[2].request},
+	} {
+		for _, size := range []int{0, 1, 4, len(next.sent) - 1} { // the head has 4 bytes
+			name, sent, want := fmt.Sprintf("%s, %d bytes, ", stage, size), next.sent[:size], io.ErrUnexpectedEOF
+			if size == 0 {
+				want = io.EOF
+			}
+			tests[name+"end"] = struct{ args args }{args{next.before, sent, io.EOF, want}}
+			tests[name+"failure"] = struct{ args args }{args{next.before, sent, errRead, errRead}}
+		}
+	}
+	setupMocks := func(t *testing.T, args args) mockSet {
+		ctrl := gomock.NewController(t)
+		ms := mockSet{NewMockConn(ctrl), NewMockGSSAPI(ctrl), uncalled(t)}
+		gomock.InOrder(expectRounds(t, ms.gssapi, args.before)...)
+		expectNoFurtherCall(t, ms.gssapi)
+
+		rounds := clientRounds(args.before)
+		stream := io.MultiReader(bytes.NewReader(append(requests(rounds), args.sent...)), iotest.ErrReader(args.end))
+		ms.conn.EXPECT().Read(gomock.Any()).MinTimes(1).DoAndReturn(stream.Read)
+		expectWrites(t, ms.conn, io.Discard, replies(rounds)...)
+		ms.conn.EXPECT().Close().MaxTimes(1)
+		return ms
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ms := setupMocks(t, tt.args)
+			svc := &SOCKS5{auth: byGSSAPI(ms.gssapi), connect: ms.operations.Connect, listen: ms.operations.Listen}
+
+			var errs []error
+			svc.Handle(ms.conn, func(err error) { errs = append(errs, err) })
+			require.Len(t, errs, 1, "calls of onError")
+			require.ErrorIs(t, errs[0], tt.args.want)
+		})
+	}
+}
+
+// If HandshakeTimeout expires or the context of HandleContext ends during the negotiation, the client connection is
+// closed at once without a further message, also without the refusal X'01' X'FF'. It does not matter whether the proxy
+// waits for a message of the client or for the implementation, also if the implementation returns an error afterwards.
+// onError gets one error, which matches os.ErrDeadlineExceeded or the error of the context, and there is no access.
+// Reason: HandleContext promises it for its context, and the limit ends every other phase before the command in
+// the same way, see TestHandshakeTimeout_disconnectsClientWithoutCommand. The proxy has not judged the client.
+func TestGSSNegotiation_noRefusalIfSessionIsStopped(t *testing.T) {
+	t.Parallel()
+
+	type args struct {
+		before  []contextAnswer // the rounds that have gone well
+		message []byte          // what the client still sends
+	}
+	type mockSet struct {
+		gssapi     *MockGSSAPI
+		operations *MockOperations
+	}
+	complete := []contextAnswer{{complete: true}}
+	errRefused := errors.New("refused by the implementation")
+
+	tests := map[string]struct {
+		args args
+		// work makes the implementation do what the message leads to. Its last method waits until over is closed.
+		work func(gssapi *MockGSSAPI, over <-chan struct{})
+	}{
+		"first round":             {args: args{nil, nil}},
+		"inside the first round":  {args: args{nil, gssMessage(gssAuthentication, clientToken(0))[:4]}},
+		"second round":            {args: args{[]contextAnswer{unfinishedToken}, nil}},
+		"protection level":        {args: args{complete, nil}},
+		"inside protection level": {args: args{complete, gssLogin.exchanges[2].request[:4]}},
+		"AcceptContext runs": {
+			args: args{nil, gssMessage(gssAuthentication, clientToken(0))},
+			work: func(gssapi *MockGSSAPI, over <-chan struct{}) {
+				gssapi.EXPECT().AcceptContext(gomock.Any()).DoAndReturn(func([]byte) (bool, []byte, error) {
+					<-over
+					return false, nil, errRefused
+				})
+			},
+		},
+		"AcceptProtectionLevel runs": {
+			args: args{complete, gssLogin.exchanges[2].request},
+			work: func(gssapi *MockGSSAPI, over <-chan struct{}) {
+				gssapi.EXPECT().Decode(gomock.Any()).DoAndReturn(maskGSSAPI{}.Decode)
+				gssapi.EXPECT().AcceptProtectionLevel(gomock.Any()).DoAndReturn(func(byte) (byte, error) {
+					<-over
+					return 0, errRefused
+				})
+			},
+		},
+	}
+	setupMocks := func(t *testing.T, args args, work func(*MockGSSAPI, <-chan struct{}), over <-chan struct{}) mockSet {
+		ms := mockSet{NewMockGSSAPI(gomock.NewController(t)), uncalled(t)}
+		gomock.InOrder(expectRounds(t, ms.gssapi, args.before)...)
+		if work != nil {
+			work(ms.gssapi, over)
+		}
+		expectNoFurtherCall(t, ms.gssapi)
+		return ms
+	}
+	stops := map[string]struct {
+		after time.Duration // how long the session runs
+		want  error
+	}{
+		"HandshakeTimeout": {DefaultHandshakeTimeout, os.ErrDeadlineExceeded},
+		"end of context":   {time.Second, context.Canceled},
+	}
+
+	for name, tt := range tests {
+		for stopName, stop := range stops {
+			t.Run(name+", "+stopName, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					over := make(chan struct{})
+					release := sync.OnceFunc(func() { close(over) })
+					defer release() // also if the test has failed
+					ms := setupMocks(t, tt.args, tt.work, over)
+					svc := &SOCKS5{
+						auth:             byGSSAPI(ms.gssapi),
+						connect:          ms.operations.Connect,
+						listen:           ms.operations.Listen,
+						handshakeTimeout: DefaultHandshakeTimeout,
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					if errors.Is(stop.want, context.Canceled) {
+						time.AfterFunc(stop.after, cancel)
+					}
+
+					s := startMemorySession(t, with(ctx, svc), clientKinds[0].wrap)
+					s.run(clientRounds(tt.args.before))
+					if tt.args.message != nil {
+						s.send(tt.args.message...)
+					}
+					// The client reads all the time, so nothing that the proxy sends can be lost.
+					rest := make(chan []byte, 1)
+					_ = s.client.SetReadDeadline(time.Time{})
+					go func() {
+						got, _ := io.ReadAll(s.client)
+						rest <- got
+					}()
+
+					expectAfter(t, stop.after, func() { s.expectOneError(stop.want) })
+					require.True(t, s.client.(*memoryConn).other.isClosed(), "the client connection is still open")
+					release()
+					require.Empty(t, <-rest, "the client got a further message")
 				})
 			})
 		}

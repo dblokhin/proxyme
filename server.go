@@ -20,7 +20,11 @@ const (
 )
 
 // GSSAPI provides contract to implement GSSAPI boilerplate.
-// Proxyme refuses client if following methods return non-nil error
+//
+// Until the client has got the agreed protection level, any non-nil error of these methods refuses it: the client gets
+// the message X'01' X'FF' of RFC 1961 and nothing after it, no other method is called, and onError of Handle gets
+// the error. An output that is too long for a message does the same. Later an error of Encode or Decode
+// fails the Write or Read of the client connection, and the client gets no message about it.
 type GSSAPI interface {
 	// AcceptContext accepts the next authentication token of the client, as gss_accept_sec_context() does, and is
 	// called once for each of them. An implementation keeps the context between the calls: the first one starts with
@@ -109,7 +113,8 @@ type Options struct {
 
 	// GSSAPI enables GSS-API authentication method.
 	// This func is wantCalled whenever new GSSAPI client connects to get an object
-	// implementing GSSAPI interface.
+	// implementing GSSAPI interface. If it returns an error, the client is refused at once with the same message
+	// as after an error of the methods of GSSAPI, and onError of Handle gets the error.
 	// OPTIONAL, default disabled.
 	GSSAPI func() (GSSAPI, error)
 

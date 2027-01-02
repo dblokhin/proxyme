@@ -25,6 +25,8 @@ var (
 	errEmptyPassword      = errors.New("empty password")
 	errInvalidTokenSize   = errors.New("invalid token size")
 	errInvalidMessageType = errors.New("invalid gssapi subnegation message type")
+
+	errInvalidProtectionLevel = errors.New("gssapi protection level is not one byte")
 )
 
 // A message is one thing for the connection: it is written by one call of Write or not at all, and read in a few
@@ -287,15 +289,25 @@ type gssapiMessage struct {
 	token       []byte
 }
 
-func (m *gssapiMessage) WriteTo(w io.Writer) (int64, error) {
+// encode returns the message as it is sent.
+func (m *gssapiMessage) encode() ([]byte, error) {
 	if len(m.token) > gssMaxTokenSize {
-		return 0, errInvalidTokenSize
+		return nil, errInvalidTokenSize
 	}
 
 	message := make([]byte, 0, gssHeadSize+len(m.token))
 	message = append(message, subnVersion, m.messageType)
 	message = binary.BigEndian.AppendUint16(message, uint16(len(m.token))) //nolint:gosec // longer ones are refused above
 	message = append(message, m.token...)
+
+	return message, nil
+}
+
+func (m *gssapiMessage) WriteTo(w io.Writer) (int64, error) {
+	message, err := m.encode()
+	if err != nil {
+		return 0, err
+	}
 
 	return writeMessage(w, message)
 }

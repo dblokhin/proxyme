@@ -198,12 +198,19 @@ func TestAuthChoice_onlyNoAuthOffered(t *testing.T) {
 // Example: AllowNoAuth and Authenticate are set. The client offers 05 02 00 02 and sends a wrong password. It gets 01 FF
 // and is not let in without authentication.
 // Reason: with a second try the order would have no effect. RFC 1928 and RFC 1929 know none.
+//
+// If Options.GSSAPI returns an error, this is a refusal by GSSAPI, too: the client gets 01 FF at once after the reply
+// 05 01, without having to send anything, and onError gets the returned error.
+// Example: the key file of the server cannot be read.
+// Reason: RFC 1961, 3.8, demands the message for a refusal "for any reason". Without it the client sees only a broken
+// connection.
+// Source: the owner agreed to it in issue #29.
 func TestAuthChoice_refusalIsFinal(t *testing.T) {
 	t.Parallel()
 
 	type args struct {
 		method  authMethod
-		refused []exchange // what the client sends after the greeting and the refusal that it gets
+		message []byte // what the client sends after the greeting, nil if it is refused without any message
 		choices []choice
 	}
 	errRefused := errors.New("refused by the test")
@@ -220,7 +227,7 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 		setupMocks func(t *testing.T) choiceMocks
 	}{
 		"wrong password": {
-			args: args{typeLogin, []exchange{{credentials("user", "wrong"), []byte{1, 0xff}}}, []choice{
+			args: args{typeLogin, credentials("user", "wrong"), []choice{
 				{enabled: []authMethod{0, 2}, offered: []authMethod{0, 2}},
 				{enabled: []authMethod{0, 2}, offered: []authMethod{2, 0}},
 				{enabled: []authMethod{0, 1, 2}, offered: []authMethod{0, 2}},
@@ -232,7 +239,7 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 			},
 		},
 		"GSSAPI refuses the token": {
-			args: args{typeGSSAPI, []exchange{{token, []byte{1, 0xff}}}, gssChoices},
+			args: args{typeGSSAPI, token, gssChoices},
 			setupMocks: func(t *testing.T) choiceMocks {
 				ctrl := gomock.NewController(t)
 				ms, gssapi := choiceMocks{auth: NewMockAuthFunctions(ctrl), operations: uncalled(t)}, NewMockGSSAPI(ctrl)
@@ -241,7 +248,6 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 				return ms
 			},
 		},
-		// Without an implementation of GSSAPI the client gets no refusal of its own.
 		"GSSAPI is not available": {
 			args: args{typeGSSAPI, nil, gssChoices},
 			setupMocks: func(t *testing.T) choiceMocks {
@@ -263,7 +269,10 @@ func TestAuthChoice_refusalIsFinal(t *testing.T) {
 
 					s := startMemorySession(t, thenClose(svc), clientKinds[0].wrap)
 					c.greet(s, tt.args.method)
-					s.run(tt.args.refused)
+					if tt.args.message != nil {
+						s.send(tt.args.message...)
+					}
+					expectAfter(t, 0, func() { require.Equal(t, []byte{1, 0xff}, s.receive(2), "the refusal") })
 					// The client insists, in case the session goes on.
 					require.Empty(t, s.sendRest(commandTo(connect, localPeer)), "the client got more than the refusal")
 					s.expectOneError(errRefused)
